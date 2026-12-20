@@ -135,15 +135,15 @@ const { castElementalSpell } = await import(new URL("scripts/items.js", root));
     const c1 = await op(comp, "apply");
     await as(player, comp, "update", { patch: { junctions: { accepted: ["wood"] } } });
     const c2 = await op(comp, "apply");
-    out["junction:composite"] = { offers: flag(comp).junctions.offers.map(o => o.element), first: c1.status, missing: c1.missing?.map(e => e.text) ?? [], second: c2.status, grant: actor.flags[ID].junctionGrant?.card === flag(comp).id };
+    out["junction:composite"] = { offers: flag(comp).junctions.offers.map(o => o.element), first: c1.status, missing: c1.missing?.map(e => e.text) ?? [], second: c2.status, grant: actor.flags[ID].junctionGrants?.c1?.card === flag(comp).id };
     // (Declined, cancelled: nothing reserved. The next round: gained again.)
     actor.flags[ID] = {};
     const d = await settle("Tremor", null);
     await op(d, "apply");
-    const declined = actor.flags[ID].junctionGrant ?? null;
+    const declined = actor.flags[ID].junctionGrants ?? null;
     const x = await settle("Tremor", ["earth"]);
     await op(x, "cancel");
-    const cancelled = actor.flags[ID].junctionGrant ?? null;
+    const cancelled = actor.flags[ID].junctionGrants ?? null;
     actor.itemTypes.effect = [];
     const y = await settle("Tremor", ["earth"]);
     await op(y, "apply");
@@ -151,7 +151,7 @@ const { castElementalSpell } = await import(new URL("scripts/items.js", root));
     const z = await settle("Tremor", ["earth"]);
     const zOffers = flag(z).junctions.offers.length;
     await op(z, "apply");
-    out["junction:decline cancel next round"] = { declined, cancelled, firstRound: earth() >= 1, nextRoundOffers: zOffers, nextRoundEffects: earth(), grantRound: actor.flags[ID].junctionGrant?.round };
+    out["junction:decline cancel next round"] = { declined, cancelled, firstRound: earth() >= 1, nextRoundOffers: zOffers, nextRoundEffects: earth(), grantRound: actor.flags[ID].junctionGrants?.c1?.round };
     game.combat = null;
     actor.getRollOptions = () => [];
 }
@@ -324,7 +324,7 @@ const move = async (token, to, extra = {}) => {
         const r = await settle();
         const offers = flag(r).junctions.offers.length;
         await op(r, "apply");
-        out[`hold:junction viewing ${view}`] = { sameRound, grantAfter: actor.flags[ID].junctionGrant?.round, nextRoundOffers: offers, total: earth() };
+        out[`hold:junction viewing ${view}`] = { sameRound, grantAfter: actor.flags[ID].junctionGrants?.src?.round, nextRoundOffers: offers, total: earth() };
         source.round = 1;
     }
     game.combats = []; game.combat = null;
@@ -369,6 +369,32 @@ const move = async (token, to, extra = {}) => {
     r.activation = prompts().slice(b3).map(msg => fromUuidSync(msg.flags[ID].trigger.targetTokenUuid)?.name);
     globalThis.game.settings = { get: () => false };
     out["hold:aura levels and squares"] = r;
+}
+
+// Astra's note on 03573c6: the encounter of the card's own token; a linked twin's encounter first in the list, advanced alone, changes
+// nothing; two encounters keep their own grants (A, B, A).
+{
+    actor.getRollOptions = () => ["junction:earth:impulse"];
+    const earth = () => actor.itemTypes.effect.filter(e => /Earth Impulse Junction/.test(e.name ?? "")).length;
+    const twin = person("Linked Twin", { parent: elsewhere });
+    twin.actor = actor;
+    const A = { started: true, id: "A", round: 1, scene, combatants: [{ token: caster }] };
+    const B = { started: true, id: "B", round: 1, scene: elsewhere, combatants: [{ token: twin }] };
+    const openAt = async token => { const m = messages.get((await openCard({ item: source("Tremor"), actor, token, targets: [] })).messageId); await as(player, m, "update", { patch: { junctions: { accepted: ["earth"] } } }); return m; };
+    actor.flags[ID] = {}; actor.itemTypes.effect = [];
+    game.combats = [B, A]; game.combat = B;
+    const q = await openAt(caster), w = await openAt(caster);
+    await op(q, "apply");
+    B.round = 2;
+    await op(w, "apply");
+    out["note:linked twin first"] = { effects: earth(), grants: structuredClone(actor.flags[ID].junctionGrants) };
+    actor.flags[ID] = {}; actor.itemTypes.effect = []; B.round = 1;
+    const a1 = await openAt(caster), b1 = await openAt(twin), a2 = await openAt(caster);
+    const r = [];
+    for (const m of [a1, b1, a2]) { await op(m, "apply"); r.push(flag(m).log.some(line => /not gained/.test(line)) ? "not gained" : "gained"); }
+    out["note:A B A"] = { results: r, effects: earth(), grants: structuredClone(actor.flags[ID].junctionGrants) };
+    game.combats = []; game.combat = null;
+    actor.getRollOptions = () => [];
 }
 
 console.log(JSON.stringify(out));

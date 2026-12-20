@@ -88,7 +88,7 @@ export async function openCard({ item, actor, token = null, message = null, targ
         answers: {},
         damage: null,
         healing: null,
-        junctions: { offers: repeat ? [] : impulseJunctionsFor(plan, actor.getRollOptions?.() ?? [], { usedThisRound: junctionUsed(actor) }), accepted: [], choices: {} },
+        junctions: { offers: repeat ? [] : impulseJunctionsFor(plan, actor.getRollOptions?.() ?? [], { usedThisRound: junctionUsed(actor, token?.uuid ?? tokenOf(actor)?.uuid ?? null) }), accepted: [], choices: {} },
         overflow: !repeat && overflowEndsAura(plan) ? { pending: hasKineticAura(actor) } : null,
         repeat: Boolean(repeat),
         rage: rageTrait(actor, plan),
@@ -187,34 +187,46 @@ function rageTrait(actor, plan) {
     return raging && (plan.kineticist?.elements ?? []).some(element => options.has(`elemental-instinct:${element}`));
 }
 
-/** The started encounter the kineticist is in (not the one the GM is viewing): null outside one. */
-function encounterOf(actor) {
+/**
+ * The started encounter of the kineticist's own token (not the one the GM is viewing, nor a linked twin's): matched by the token's UUID —
+ * scene and token —; with no token named, by the actor's full UUID, only when exactly one encounter has it. Null outside one.
+ */
+function encounterOf(actor, tokenUuid) {
     const combats = [...(game.combats?.contents ?? game.combats ?? [])];
     if (game.combat && !combats.includes(game.combat)) combats.push(game.combat);
-    return combats.find(combat => combat?.started && [...(combat.combatants ?? [])].some(c => (c.actor?.id ?? c.token?.actor?.id ?? c.actorId) === actor?.id)) ?? null;
+    const started = combats.filter(combat => combat?.started);
+    const tokenOfCombatant = c => c.token?.uuid ?? (c.sceneId && c.tokenId ? `Scene.${c.sceneId}.Token.${c.tokenId}` : null);
+    if (tokenUuid) return started.find(combat => [...(combat.combatants ?? [])].some(c => tokenOfCombatant(c) === tokenUuid)) ?? null;
+    const actorUuid = actor?.uuid ?? null;
+    const found = started.filter(combat => actorUuid && [...(combat.combatants ?? [])].some(c => (c.actor?.uuid ?? c.token?.actor?.uuid) === actorUuid));
+    return found.length === 1 ? found[0] : null;
 }
 
-function junctionUsed(actor) {
+/** The round's grant in one encounter (each encounter its own: a linked actor in two never overwrites the other's). */
+const grantIn = (actor, combat) => actor?.flags?.[MODULE_ID]?.junctionGrants?.[combat.id] ?? null;
+
+function junctionUsed(actor, tokenUuid) {
     // ("You can gain only one impulse junction per round": rounds exist in the kineticist's encounter; outside one there's no limit to track.)
-    const combat = encounterOf(actor);
+    const combat = encounterOf(actor, tokenUuid);
     if (!combat) return false;
     const key = roundKey(combat, game.time.worldTime);
-    return actor?.flags?.[MODULE_ID]?.junctionGrant?.round === key || actor?.flags?.[MODULE_ID]?.junctionRound === key;
+    return grantIn(actor, combat)?.round === key || actor?.flags?.[MODULE_ID]?.junctionGrant?.round === key || actor?.flags?.[MODULE_ID]?.junctionRound === key;
 }
 
 /**
- * At settlement, the round's one impulse junction reserved on the kineticist for this card (one per actor at a time): false — and why — when
- * another card already gained it this round. Outside an encounter there's no round to limit.
+ * At settlement, the round's one impulse junction reserved on the kineticist for this card, in its token's encounter (one per actor at a time):
+ * false — and why — when another card already gained it this round there. Outside an encounter there's no round to limit.
  */
 async function reserveJunction(actor, state) {
-    const combat = encounterOf(actor);
+    const combat = encounterOf(actor, state.sourceTokenUuid ?? null);
     if (!combat) return { granted: true };
     const round = roundKey(combat, game.time.worldTime);
     return inCardTurn(`junction:${actor.uuid}`, async () => {
-        const grant = actor.flags?.[MODULE_ID]?.junctionGrant;
-        if ((grant?.round === round && grant.card !== state.id) || (!grant && actor.flags?.[MODULE_ID]?.junctionRound === round)) return { granted: false, why: "another impulse already gained this round's impulse junction" };
-        await actor.setFlag(MODULE_ID, "junctionGrant", { round, card: state.id });
-        const stored = actor.flags?.[MODULE_ID]?.junctionGrant;
+        const flags = actor.flags?.[MODULE_ID] ?? {};
+        const grant = grantIn(actor, combat) ?? (flags.junctionGrant?.round === round ? flags.junctionGrant : null);
+        if ((grant?.round === round && grant.card !== state.id) || (!grant && flags.junctionRound === round)) return { granted: false, why: "another impulse already gained this round's impulse junction" };
+        await actor.setFlag(MODULE_ID, "junctionGrants", { ...(flags.junctionGrants ?? {}), [combat.id]: { round, card: state.id } });
+        const stored = grantIn(actor, combat);
         if (stored?.round !== round || stored.card !== state.id) throw new Error("the impulse junction couldn't be reserved");
         return { granted: true };
     });

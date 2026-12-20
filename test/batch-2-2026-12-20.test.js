@@ -57,3 +57,12 @@ t("junctions follow the kineticist's own encounter, whatever the GM views; its n
 t("the aura: Scene Levels on moves, Level changes, turns and activation; nearest squares of large creatures and holders", () => {
     assert.deepEqual(out["hold:aura levels and squares"], { otherLevelAdjacent: 0, levelDownSameSpot: 1, levelUpSameSpot: 0, largeNearestWithin: 1, largeLeaves: 0, largeFromLeft: 1, largeHolder: 1, turnOtherLevel: 0, turnSameLevel: 1, activation: ["Level Pollen Same"] });
 });
+
+t("junctions: the card's own token's encounter, not a linked twin's; two encounters keep their own grants (A, B, A)", () => {
+    assert.equal(out["note:linked twin first"].effects, 1);
+    assert.deepEqual(Object.keys(out["note:linked twin first"].grants), ["A"]);
+    assert.equal(out["note:linked twin first"].grants.A.round, "A:1");
+    assert.deepEqual(out["note:A B A"].results, ["gained", "gained", "not gained"]);
+    assert.equal(out["note:A B A"].effects, 2);
+    assert.deepEqual(Object.fromEntries(Object.entries(out["note:A B A"].grants).map(([k, v]) => [k, v.round])), { A: "A:1", B: "B:1" });
+});
