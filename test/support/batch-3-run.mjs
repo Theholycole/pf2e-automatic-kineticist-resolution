@@ -191,6 +191,24 @@ const wheelTargets = () => { const ally = person(`Ally ${n}`), foe = person(`Foe
     };
     out["extract:area resisted+weak"] = await tremor("mixed", a => { extracted(a); a.attributes = { resistances: [{ type: "bludgeoning", value: 5 }], weaknesses: [{ type: "area-damage", value: 5 }], immunities: [] }; });
     out["extract:weakness exception"] = await tremor("except", a => { extracted(a); a.attributes = { resistances: [{ type: "physical", value: 5 }], weaknesses: [{ type: "bludgeoning", value: 4, exceptions: ["area-damage"] }], immunities: [] }; });
+    // (A wood impulse: bludgeoning resistance ignored; bludgeoning weakness per instance, wood weakness (apply-once) once — in either order.)
+    const wood = async (label, json) => {
+        const t = person(`Extract ${label}`);
+        extracted(t.actor);
+        t.actor.attributes = { resistances: [{ type: "bludgeoning", value: 5 }], weaknesses: [{ type: "bludgeoning", value: 3 }, { type: "wood", value: 5, applyOnce: true }], immunities: [] };
+        let got = null;
+        t.actor.applyDamage = async ({ damage, skipIWR }) => { got = { total: damage.total ?? damage, skipIWR: Boolean(skipIWR) }; };
+        const m = await open("Flying Flame", [t]);
+        flag(m).plan.traits = [...flag(m).plan.traits.filter(trait => trait !== "fire"), "wood"];
+        flag(m).targets[0].degree = "failure"; flag(m).damage = { json, total: JSON.parse(json).total };
+        await op(m, "apply");
+        return got.total;
+    };
+    out["extract:wood once"] = [
+        await wood("wood one", '{"total":10,"instances":[{"type":"bludgeoning","total":10}]}'),
+        await wood("wood b+p", '{"total":20,"instances":[{"type":"bludgeoning","total":10},{"type":"piercing","total":10}]}'),
+        await wood("wood p+b", '{"total":20,"instances":[{"type":"piercing","total":10},{"type":"bludgeoning","total":10}]}')
+    ];
     out["extract:none"] = await run("none", a => { a.attributes = { resistances: [{ type: "fire", value: 5 }], weaknesses: [], immunities: [] }; }, fire);
 }
 
