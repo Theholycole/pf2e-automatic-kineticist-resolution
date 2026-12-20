@@ -308,9 +308,11 @@ function loadCard(messageId) {
     const ledger = ledgerOf(state);
     return {
         message, state, ledger,
+        // (A ledger the card names that isn't there: its hidden rows can't be read, so nothing is written over it.)
+        ledgerLost: Boolean(state.ledgerId) && !game.messages.get(state.ledgerId),
         rows: () => [...state.targets, ...ledger.targets],
         row: id => state.targets.find(entry => entry.id === id) ?? ledger.targets.find(entry => entry.id === id) ?? null,
-        save: () => saveCard(message, state, ledger)
+        save: () => (Boolean(state.ledgerId) && !game.messages.get(state.ledgerId) ? Promise.resolve(false) : saveCard(message, state, ledger))
     };
 }
 
@@ -363,9 +365,15 @@ function cardSceneId(state, message) {
     return state.sceneId ?? fromUuidSync(state.sourceTokenUuid)?.parent?.id ?? message?.speaker?.scene ?? null;
 }
 
+/** The printed number of targets: "up to three creatures", or a single target ("a willing living creature"). */
+function targetLimit(plan) {
+    const limits = [plan?.targeting?.maxTargets, plan?.targeting?.target?.count].map(Number).filter(value => Number.isFinite(value) && value > 0);
+    return limits.length ? Math.min(...limits) : null;
+}
+
 // (A row's place on the card: one creature once — a linked actor's second token is the same creature —, and no more than the printed number.)
 function admitRows(state, rows, entries) {
-    const max = Number(state.plan.targeting.maxTargets) || null;
+    const max = targetLimit(state.plan);
     for (const entry of entries) {
         if (rows.some(row => row.tokenUuid === entry.tokenUuid)) continue;
         const same = rows.find(row => row.actorUuid && row.actorUuid === entry.actorUuid && !row.excluded);
@@ -453,11 +461,15 @@ const OPS = {
     async useRegion({ regionUuid, tokenUuids }, userId, card) {
         const { state, message } = card;
         const region = fromUuidSync(regionUuid);
-        const why = regionRefusal(region, state, message, userId);
-        if (why) { tellUser(userId, `${state.itemName}: ${why}.`); return { status: "refused", reason: why }; }
-        state.regionUuid = region.uuid;
-        state.areaCenter = { x: region.shapes?.[0]?.x ?? null, y: region.shapes?.[0]?.y ?? null };
-        if (!(await card.save())) return { status: "failed" };
+        // (Claims of one Region run one after another, each checked against the others' stored cards after the last one's write landed.)
+        const claimed = await inCardTurn(`region:${regionUuid}`, async () => {
+            const why = regionRefusal(region, state, message, userId);
+            if (why) { tellUser(userId, `${state.itemName}: ${why}.`); return { status: "refused", reason: why }; }
+            state.regionUuid = region.uuid;
+            state.areaCenter = { x: region.shapes?.[0]?.x ?? null, y: region.shapes?.[0]?.y ?? null };
+            return (await card.save()) ? null : { status: "failed" };
+        });
+        if (claimed) return claimed;
         if (tokenUuids?.length) await OPS.addTargets({ tokenUuids }, userId, loadCard(message.id));
         return { status: "updated" };
     },
@@ -626,7 +638,7 @@ const REACHES = { attack: "roll the attack", save: "no save yet" };
  * and recorded on the card before the next. A change that fails is named and left for a retry (only what failed runs again) or the GM's
  * exclusion of its row; a record that can't be written stops everything until the GM says whether that step happened.
  */
-async function applyCard(card, { choice = null } = {}) {
+async function applyCard(card, { choice = null, key = null } = {}) {
     const { message, state, ledger } = card;
     if (!["open", "partial", "applying"].includes(state.status)) return { status: "locked" };
     if (state.disrupted) return { status: "disrupted" };
@@ -636,11 +648,19 @@ async function applyCard(card, { choice = null } = {}) {
     const sourceToken = state.sourceTokenUuid ? await fromUuid(state.sourceTokenUuid).catch(() => null) : null;
     const item = await fromUuid(state.itemUuid).catch(() => null);
     const sceneId = cardSceneId(state, message);
-    // (A step started whose record never landed: the GM says whether it happened.)
-    if (state.pending && !state.receipts?.[state.pending]) {
-        if (choice === "done") state.receipts = { ...state.receipts, [state.pending]: "(marked done by the GM)" };
-        else if (choice !== "again") return { status: "reconcile", step: state.pending };
-        state.pending = null;
+    if (card.ledgerLost) return stopped(card, "its hidden creatures' ledger message is gone, so nothing was applied — post the impulse again");
+    // (Steps whose outcome isn't known — a record that never landed, an error that left no trace to read —: the GM says, one by one.)
+    const unsure = new Set(state.uncertain ?? []);
+    if (state.pending && !state.receipts?.[state.pending]) unsure.add(state.pending);
+    state.pending = null;
+    if (choice && key && unsure.has(key)) {
+        if (choice === "done") state.receipts = { ...state.receipts, [key]: true };
+        unsure.delete(key);
+    }
+    state.uncertain = [...unsure];
+    if (unsure.size) {
+        await card.save();
+        return { status: "reconcile", steps: [...unsure] };
     }
     const first = state.status === "open";
     if (first) {
@@ -663,7 +683,7 @@ async function applyCard(card, { choice = null } = {}) {
         if (row.actorUuid && seen.has(row.actorUuid)) missing.push({ rowId: row.id, text: "the same creature as another row" });
         seen.add(row.actorUuid);
     }
-    const max = Number(plan.targeting.maxTargets) || null;
+    const max = targetLimit(plan);
     if (max && included.length > max) missing.push({ rowId: null, text: `${included.length} creatures are included; the limit is ${max} — exclude some` });
     const attack = r.kind === "attack" || (r.kind === "blast" && !r.blast?.native);
     if (attack || r.check) for (const row of included) if (!row.degree) missing.push({ rowId: row.id, text: attack ? REACHES.attack : REACHES.save });
@@ -710,13 +730,13 @@ async function applyCard(card, { choice = null } = {}) {
     state.missing = [];
     const context = { sourceActor, sourceToken, item, plan, instanceId: state.id, damageJSON: state.damage?.json ?? null, healingTotal: state.healing?.total ?? null, dc: state.dc, targets, regionUuid: state.regionUuid ?? null,
         areaCenter: plan.targeting.area && ["burst", "cylinder"].includes(plan.targeting.area.type) && state.areaCenter?.x != null ? state.areaCenter : null, answers: state.answers, countsAs: state.countsAs };
-    const secretRows = new Set(ledger.targets.map(row => row.id));
     // The steps, each with its record key: the changes, then what acts on the scene or the kineticist.
-    const steps = keyChanges(changes).map(({ key, change }) => ({ key, secret: secretRows.has(change.target), run: async () => [await applyChange(change, context)] }));
+    const steps = keyChanges(changes).map(({ key, change }) => ({ key, change, run: async () => [await applyChange(change, context)] }));
     if (state.junctions.accepted?.length) steps.push({ key: "junction-round", run: async () => { await sourceActor.setFlag(MODULE_ID, "junctionRound", roundKey(game.combat, game.time.worldTime)); return []; } });
     if (r.kind === "stance" || plan.lifecycle.stance) steps.push({ key: "stance", run: () => applyStance(sourceActor, plan, context, state) });
     if (r.armor) steps.push({ key: "armor", run: () => applyArmor(sourceActor, plan, context) });
-    if (r.creations?.length && state.stagedCreations?.length && !state.creationsPlaced) steps.push({ key: "creations", run: async () => { const made = await commitCreations(state); state.creationsPlaced = true; return [`Placed: ${made.join(", ")}`]; } });
+    // (Creations keep their own record of each one made: a retry makes only the rest.)
+    if (r.creations?.length && state.stagedCreations?.length && !state.creationsPlaced) steps.push({ key: "creations", retrySafe: true, run: async () => { const made = await commitCreations(state); state.creationsPlaced = true; return [`Placed: ${made.join(", ")}`]; } });
     const lifecycle = impulseLifecycle(plan);
     if (lifecycle.tracked) steps.push({ key: "tracker", run: () => startTracker(sourceActor, plan, context, state) });
     // Overflow: the kinetic aura deactivates.
@@ -728,36 +748,72 @@ async function applyCard(card, { choice = null } = {}) {
     state.status = "applying";
     state.receipts ??= {};
     if (!(await card.save())) return stopped(card, "the card couldn't be reserved for applying; nothing was applied");
-    const failed = [];
+    const failed = [], uncertain = [], held = new Set();
     for (const step of steps) {
         if (state.receipts[step.key]) continue;
+        const target = step.change?.target ?? null;
+        // (A change to a creature whose earlier change didn't land waits for it: the Effect and immunity after the healing.)
+        if (target && held.has(target)) continue;
         state.pending = step.key;
         if (!(await card.save())) return stopped(card, "the card couldn't record the next step; nothing more was applied");
+        // (Secrecy and the creature read again now: hidden since the rolls, or its token changed since the check.)
+        const secret = Boolean(target && ledger.targets.some(row => row.id === target));
+        if (target && target !== "source") {
+            const { map, problems } = await documentsFor([card.row(target)].filter(Boolean), sceneId);
+            if (problems.length || !map.has(target)) {
+                failed.push({ key: step.key, text: problems[0]?.text ?? "its row is gone", secret });
+                held.add(target);
+                state.pending = null;
+                continue;
+            }
+            context.targets.set(target, map.get(target));
+        }
+        const verify = step.change ? outcomeProbe(step.change, context) : null;
         let lines;
-        try { lines = await (step.secret ? privately(step.run) : step.run()); }
+        try { lines = await (secret ? privately(step.run) : step.run()); }
         catch (error) {
             console.error(`${MODULE_ID} | ${step.key} failed`, error);
-            failed.push({ key: step.key, text: error.message, secret: step.secret });
+            const outcome = verify?.() ?? (step.retrySafe ? "unchanged" : "unknown");
             state.pending = null;
-            continue;
+            if (outcome === "changed") {
+                // (It landed, then something after it threw: recorded as done, never replayed.)
+                lines = [`${step.key}: done, with an error after it (${error.message})`];
+            } else {
+                (outcome === "unchanged" ? failed : uncertain).push({ key: step.key, text: error.message, secret });
+                if (target) held.add(target);
+                continue;
+            }
         }
-        (step.secret ? ledger.log : state.log).push(...(lines ?? []));
-        state.receipts[step.key] = step.secret ? true : (lines ?? []).join(" ") || true;
+        (secret ? ledger.log : state.log).push(...(lines ?? []));
+        state.receipts[step.key] = true;
         state.pending = null;
         if (!(await card.save())) return stopped(card, `“${step.key}” was done but couldn't be recorded — check it, then mark it done or run it again`);
     }
+    state.uncertain = uncertain.map(entry => entry.key);
     if (first) state.log.push(...notes);
     if (r.creations?.length && !state.creationsPlaced) state.log.push("Creations: use “Place creations” on the card, then the GM confirms them.");
     if (r.kind === "spell" && !state.spellResolved) state.log.push(`${r.spell.name}: use “Resolve the spell” on the card (the spell module's card follows).`);
     // (A row is applied when every change to it is recorded.)
     const keyed = keyChanges(changes);
     for (const row of included) row.applied = keyed.filter(({ change }) => change.target === row.id).every(({ key }) => state.receipts[key]);
-    state.failures = failed.map(({ key, text, secret }) => ({ key, text: secret ? "a hidden creature's change failed (see the GM ledger)" : `${key}: ${text}` }));
-    for (const failure of failed.filter(entry => entry.secret)) ledger.log.push(`${failure.key} failed — ${failure.text}`);
-    state.status = failed.length ? "partial" : "applied";
+    const outcomes = [...failed, ...uncertain.map(entry => ({ ...entry, text: `${entry.text} — it may or may not have happened` }))];
+    state.failures = outcomes.map(({ key, text, secret }) => ({ key, text: secret ? "a hidden creature's change failed (see the GM ledger)" : `${key}: ${text}` }));
+    for (const failure of outcomes.filter(entry => entry.secret)) ledger.log.push(`${failure.key} failed — ${failure.text}`);
+    const waiting = steps.some(step => !state.receipts[step.key]);
+    state.status = outcomes.length || waiting ? "partial" : "applied";
     if (!(await card.save())) return stopped(card, "everything was applied but the card couldn't say so; press Apply again to finish");
     if (failed.length) ui.notifications?.warn?.(`${state.itemName}: ${failed.length} change(s) failed — retry Apply for them, or exclude their rows.`);
-    return { status: state.status, log: state.log, failed: failed.map(entry => entry.key) };
+    return { status: uncertain.length ? "reconcile" : state.status, log: state.log, failed: outcomes.map(entry => entry.key) };
+}
+
+/** What a change would visibly alter on its creature (HP, temporary HP, its items): read again after an error, to tell landed from not. */
+function outcomeProbe(change, context) {
+    if (!["damage", "heal", "tempHp", "effect", "condition"].includes(change.op)) return null;
+    const actor = change.target === "source" ? context.sourceActor : context.targets?.get?.(change.target)?.actor;
+    if (!actor) return null;
+    const read = () => JSON.stringify([actor.system?.attributes?.hp?.value ?? actor.hp ?? null, actor.system?.attributes?.hp?.temp ?? null, actor.items?.size ?? null, actor.itemTypes?.effect?.length ?? null, actor.itemTypes?.condition?.length ?? null]);
+    const before = read();
+    return () => (read() === before ? "unchanged" : "changed");
 }
 
 /** Applying stopped: the GMs told, the card left as it stands for the next Apply or the GM's answer. */
@@ -861,7 +917,8 @@ function cardHTML(message, state) {
         const nameOf = id => state.targets.find(row => row.id === id)?.name ?? "?";
         const problems = [...(state.missing ?? []).map(entry => `${entry.rowId ? `${nameOf(entry.rowId)}: ` : ""}${entry.text}`), ...(state.failures ?? []).map(entry => `Failed — ${entry.text}`)];
         if (problems.length) parts.push(`<ul class="pf2e-kin-notes">${problems.map(text => `<li class="gm">${escapeHTML(text)}</li>`).join("")}</ul>`);
-        if (state.pending && !state.receipts?.[state.pending]) parts.push(`<p class="pf2e-kin-overflow">Applying stopped at “${escapeHTML(state.pending)}”: it may or may not have happened. Check it, then <button type="button" data-kin="reconcile" data-choice="done">It happened</button> <button type="button" data-kin="reconcile" data-choice="again">Run it again</button></p>`);
+        const unsure = [...new Set([...(state.uncertain ?? []), ...(state.pending && !state.receipts?.[state.pending] ? [state.pending] : [])])];
+        for (const key of unsure) parts.push(`<p class="pf2e-kin-overflow">“${escapeHTML(key)}” may or may not have happened. Check it, then <button type="button" data-kin="reconcile" data-key="${escapeHTML(key)}" data-choice="done">It happened</button> <button type="button" data-kin="reconcile" data-key="${escapeHTML(key)}" data-choice="again">Run it again</button></p>`);
     }
     if (["open", "partial", "applying"].includes(state.status)) parts.push(`<div class="pf2e-kin-actions">${state.status !== "open" ? `<em>${state.status === "partial" ? "Partly applied." : "Being applied."}</em> ` : ""}${gm ? `<button type="button" data-kin="apply"><i class="fa-solid fa-check"></i> ${state.status === "open" ? "Apply" : "Retry Apply"} (GM)</button>` : `<em>The GM confirms and applies.</em>`}${(owner || gm) && state.status === "open" ? ` <button type="button" data-kin="cancel">Cancel</button>` : ""}</div>`);
     else parts.push(`<p class="pf2e-kin-status">${state.status === "applied" ? "Applied." : "Cancelled."}</p>`);
@@ -898,7 +955,7 @@ function targetsHTML(state, { owner, locked, noRolls = false }) {
         </li>`;
     }).join("");
     const who = { area: "Creatures in the area", "passed-through": "Creatures passed through", trigger: "The triggering creature", targets: "Targets", aura: "Creatures in your kinetic aura", chosen: "Chosen creatures" }[plan.targeting.who] ?? "Targets";
-    return `<div class="pf2e-kin-targets"><p>${escapeHTML(who)}${plan.targeting.maxTargets ? ` (up to ${plan.targeting.maxTargets})` : ""}: ${!locked && (owner || game.user.isGM) ? `<button type="button" data-kin="add-targets">Add current targets</button>` : ""}
+    return `<div class="pf2e-kin-targets"><p>${escapeHTML(who)}${targetLimit(plan) ? ` (up to ${targetLimit(plan)})` : ""}: ${!locked && (owner || game.user.isGM) ? `<button type="button" data-kin="add-targets">Add current targets</button>` : ""}
         ${!locked && game.user.isGM && !noRolls && state.targets.some(t => !t.degree && !t.excluded) && !attack ? `<button type="button" data-kin="roll-all">Roll all saves</button>` : ""}</p><ul>${rows || "<li><em>Target the creatures, then “Add current targets”.</em></li>"}</ul></div>`;
 }
 
@@ -973,7 +1030,7 @@ function bindCard(message, element, state) {
     handle('[data-kin="summon"]', () => import("./creations.js").then(module => module.summonElemental(message, state)));
     handle('[data-kin="apply"]', () => requestOp("apply", { messageId: message.id }));
     handle('[data-kin="cancel"]', () => requestOp("cancel", { messageId: message.id }));
-    handle('[data-kin="reconcile"]', node => requestOp("reconcile", { messageId: message.id, choice: node.dataset.choice }));
+    handle('[data-kin="reconcile"]', node => requestOp("reconcile", { messageId: message.id, choice: node.dataset.choice, key: node.dataset.key }));
     handle('[data-kin="confirm-creations"]', () => requestOp("placeCreations", { messageId: message.id }));
     blastFamily.bind?.(message, element, state, handle);
 }

@@ -85,7 +85,15 @@ export async function placeCreationsOp(payload, userId, card) {
     if (state.pending === "creations") return { status: "reconcile", step: "creations" };
     state.pending = "creations";
     if (!(await card.save())) return { status: "failed" };
-    const made = await commitCreations(state);
+    let made;
+    try { made = await commitCreations(state); }
+    catch (error) {
+        // (Some weren't made: those that were are recorded on the card, so confirming again makes only the rest.)
+        state.pending = null;
+        await card.save();
+        notifyError(state.itemName, error);
+        return { status: "partial" };
+    }
     state.creationsPlaced = true;
     state.pending = null;
     state.receipts = { ...(state.receipts ?? {}), creations: true };
@@ -98,21 +106,27 @@ export async function placeCreationsOp(payload, userId, card) {
 export async function commitCreations(state) {
     const actor = await fromUuid(state.sourceActorUuid);
     const scene = (state.sceneId ? game.scenes?.get?.(state.sceneId) : null) ?? canvas.scene;
-    const made = [];
-    for (const placement of state.stagedCreations ?? []) {
+    const made = [], failed = [];
+    state.placedCreations ??= [];
+    for (const [index, placement] of (state.stagedCreations ?? []).entries()) {
+        // (Each one made is checked and recorded by its place in the list: a retry never makes it twice.)
+        if (state.placedCreations.includes(index)) continue;
+        const before = made.length;
         try {
             if (placement.kind === "token" && placement.point) {
                 const base = await creationActor(placement.entry, state, actor);
                 const tokenSource = (await base.getTokenDocument({ x: placement.point.x, y: placement.point.y, actorLink: false, name: `${placement.entry.name} (${actor.name})`,
                     disposition: actor.prototypeToken?.disposition ?? 1, flags: { [MODULE_ID]: { instance: state.id, creation: placement.entry.name, source: actor.uuid, ...(placement.mount ? { mountFor: placement.mount } : {}) } } })).toObject();
                 const [token] = await scene.createEmbeddedDocuments("Token", [tokenSource]);
+                if (!token) throw new Error("its token wasn't created");
                 // (The kineticist's owners control their creation.)
                 if (token?.actor) await token.actor.update(Object.fromEntries(Object.entries(actor.ownership ?? {}).filter(([id, level]) => id !== "default" && level >= 3).map(([id]) => [`ownership.${id}`, 3]))).catch(() => null);
                 made.push(token?.name);
             } else if (placement.kind === "wall") {
                 const [a, b] = placement.points;
                 const [wall] = await scene.createEmbeddedDocuments("Wall", [{ c: [a.x, a.y, b.x, b.y], move: CONST.WALL_MOVEMENT_TYPES?.NORMAL ?? 20, sight: placement.entry.name === "Scrap Barricade" ? CONST.WALL_SENSE_TYPES?.NORMAL ?? 20 : CONST.WALL_SENSE_TYPES?.NORMAL ?? 20, light: CONST.WALL_SENSE_TYPES?.NORMAL ?? 20, sound: CONST.WALL_SENSE_TYPES?.LIMITED ?? 10,
-                    flags: { [MODULE_ID]: { instance: state.id, creation: placement.entry.name, sections: placement.entry.ac ? { ac: placement.entry.ac, hardness: placement.entry.hardness, hp: placement.entry.hp } : null, onDestroyed: placement.entry.onDestroyed ?? null } } }]);
+                    flags: { [MODULE_ID]: { instance: state.id, made: true, creation: placement.entry.name, sections: placement.entry.ac ? { ac: placement.entry.ac, hardness: placement.entry.hardness, hp: placement.entry.hp } : null, onDestroyed: placement.entry.onDestroyed ?? null } } }]);
+                if (!wall) throw new Error("its wall wasn't created");
                 made.push(`${placement.entry.name} (wall)`);
                 if (placement.entry.onDestroyed?.collapse) await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor }), whisper: ChatMessage.getWhisperRecipients("GM").map(user => user.id),
                     content: `<p><strong>${escapeHTML(placement.entry.name)}</strong>: each 10-foot section has AC ${placement.entry.ac}, Hardness ${placement.entry.hardness}, ${placement.entry.hp} HP. If any section is destroyed, the wall collapses: ${escapeHTML(componentsFormula(placement.entry.onDestroyed.damage))} (basic Reflex, class DC) to each adjacent creature — target them and use the impulse's card again, or roll it from here.</p>`,
@@ -120,16 +134,20 @@ export async function commitCreations(state) {
             } else if (placement.kind === "region") {
                 const size = scene.grid?.size ?? canvas.grid.size, feet = scene.grid?.distance ?? canvas.grid.distance;
                 const width = (placement.entry.length ?? 5) / feet * size, height = (placement.entry.width ?? 5) / feet * size;
-                await scene.createEmbeddedDocuments("Region", [{ name: `${placement.entry.name} (${actor.name})`, color: "#55aa55", shapes: [{ type: "rectangle", x: placement.point.x, y: placement.point.y, width, height, rotation: 0, hole: false }],
+                const [region] = await scene.createEmbeddedDocuments("Region", [{ name: `${placement.entry.name} (${actor.name})`, color: "#55aa55", shapes: [{ type: "rectangle", x: placement.point.x, y: placement.point.y, width, height, rotation: 0, hole: false }],
                     behaviors: placement.entry.difficult ? [{ name: `${placement.entry.name}: difficult terrain`, type: "modifyMovementCost", system: { difficulties: { walk: 2, travel: 2 } } }] : [],
                     flags: { [MODULE_ID]: { instance: state.id, made: true, creation: placement.entry.name, cover: placement.entry.cover ?? null, climbDc: placement.entry.climbDc ?? null } } }]);
+                if (!region) throw new Error("its area wasn't created");
                 made.push(placement.entry.name);
             } else if (placement.kind === "food") {
-                await foodCard(placement.entry, state, actor);
+                const card = await foodCard(placement.entry, state, actor);
+                if (!card) throw new Error("its card wasn't posted");
                 made.push(placement.entry.name);
             }
-        } catch (error) { notifyError(`Placing ${placement.entry?.name}`, error); }
+            if (made.length > before) state.placedCreations.push(index);
+        } catch (error) { failed.push(`${placement.entry?.name}: ${error.message}`); }
     }
+    if (failed.length) throw new Error(`not made — ${failed.join("; ")}`);
     return made;
 }
 
@@ -162,7 +180,7 @@ async function creationActor(entry, state, sourceActor) {
 /** A food card (Fresh Produce, the bladderwort's fruit): the creature eats it with an Interact action to regain HP and get its Effect. */
 async function foodCard(entry, state, actor) {
     const recipient = state.targets.find(t => !t.excluded);
-    await ChatMessage.create({
+    return ChatMessage.create({
         speaker: ChatMessage.getSpeaker({ actor }),
         content: `<p><strong>${escapeHTML(entry.name)}</strong>${recipient ? ` for ${escapeHTML(recipient.name)}` : ""}: eat it (Interact) to regain ${escapeHTML(componentsFormula(entry.food?.components ?? []))} HP.${entry.food?.spoils ? " It withers at the start of the kineticist's next turn." : ""}</p>`,
         flags: { [MODULE_ID]: { food: { name: entry.name, components: entry.food?.components ?? [], immunityRounds: entry.food?.immunityRounds ?? null, effectUuid: state.plan.resolution.effects.find(effect => effect.uuid && effect.linked)?.uuid ?? null,

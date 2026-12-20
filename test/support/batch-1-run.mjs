@@ -110,7 +110,7 @@ for (const kind of ["normal", "unrolled", "missing damage", "overlap", "deleted"
         const first = await op(m, "apply");
         target.veto = null;
         const second = await op(m, "apply");
-        const third = choice ? await op(m, "reconcile", { choice }) : null;
+        const third = choice ? await op(m, "reconcile", { choice, key: second.steps?.[0] }) : null;
         return { hp: t.actor.hp, first: first.status, second: second.status, third: third?.status ?? null, status: flag(m).status };
     };
     // (Writes: 1 reservation, 2 the damage step started, 3 its record, 4 the tracker started… the last one the status.)
@@ -249,6 +249,65 @@ for (const mode of ["normal", "immune", "excluded", "empty", "self", "immune bef
     await op(c, "cancel");
     const afterCancel = (await as(player, c, "stageCreations", { placements, sceneId: "scene" })).status;
     out.creations = { wrongScene, staged, beforeApply, applied: applied.status, onCardScene: scene.made.length, onViewedScene: elsewhere.made.length, placed: flag(m).creationsPlaced, afterCancel };
+}
+
+// Astra's hold on 480d4f1: hidden after the rolls; the ledger gone; damage that lands then throws; a token swapped mid-Apply; Ocean's Balm's
+// single target; healing that fails before its Effect and immunity; two cards claiming one Region at once; a creation the scene refuses; a
+// step with nothing to read back.
+{
+    for (const kind of ["hide", "lost", "lateThrow", "swap"]) {
+        const t = person(`${kind} Secret`), b = person(`${kind} Other`);
+        t.hidden = kind === "lost";
+        const m = await open("Flying Flame", [t, b]);
+        ready(m);
+        if (kind === "lost") messages.delete(flag(m).ledgerId);
+        if (kind === "hide") t.hidden = true;
+        if (kind === "lateThrow") { const orig = t.actor.applyDamage.bind(t.actor); t.actor.applyDamage = async c => { await orig(c); t.actor.applyDamage = orig; throw Error("after"); }; }
+        if (kind === "swap") { const orig = messages.get(m.id).update.bind(messages.get(m.id)); messages.get(m.id).update = async d => { docs.set(t.uuid, b); return orig(d); }; }
+        const k = messages.size, r = await op(m, "apply"), r2 = await op(m, "apply");
+        out[`hold:${kind}`] = { first: r.status, second: r2.status, hp: [t.actor.hp, b.actor.hp], publicName: kind === "hide" || kind === "lost" ? JSON.stringify(messages.get(m.id).flags).includes(t.name) : null,
+            damageWhispers: [...messages.values()].slice(k).filter(x => x.flags?.pf2e?.damageTaken).map(x => x.whisper?.length ?? 0), gmNote: [...messages.values()].slice(k).some(x => /ledger message is gone/.test(x.content ?? "")) };
+    }
+    for (const kind of ["pair", "failed"]) {
+        const t = person(`${kind} Patient`), b = person(`${kind} Extra`);
+        const m = await open("Ocean's Balm", kind === "pair" ? [t, b] : [t]);
+        flag(m).healing = { total: 6 };
+        t.actor.fails = kind === "failed";
+        const heal = t.actor.applyDamage.bind(t.actor);
+        if (kind === "failed") t.actor.applyDamage = async c => { if (t.actor.fails) throw new Error("no"); return heal(c); };
+        const r = await op(m, "apply");
+        t.actor.fails = false;
+        const r2 = await op(m, "apply");
+        out[`hold:${kind}`] = { first: r.status, second: r2.status, hp: [t.actor.hp, b.actor.hp], immunities: t.actor.itemTypes.effect.filter(e => e.flags?.[ID]?.immunity).length, excluded: flag(m).targets.map(row => row.excluded) };
+    }
+    const region = put({ id: "simultaneous", uuid: "Scene.scene.Region.simultaneous", parent: scene, flags: {}, shapes: [{ x: 1, y: 2 }], testPoint: () => false });
+    onRegionCreated(region, {}, "gm");
+    globalThis[Symbol.for(`${ID}.regionsMade`)].get(region.uuid).at = Date.now() + 5;
+    const c1 = await open("Scorching Column", []), c2 = await open("Scorching Column", []);
+    const write = messages.get(c1.id).update.bind(messages.get(c1.id));
+    messages.get(c1.id).update = async d => { await new Promise(resolve => setTimeout(resolve, 20)); return write(d); };
+    const race = await Promise.all([c1, c2].map(x => op(x, "useRegion", { regionUuid: region.uuid })));
+    out["hold:race"] = { results: race.map(x => x.status), bound: [flag(c1).regionUuid, flag(c2).regionUuid] };
+    scene.made = [];
+    const placements = [{ entry: { name: "Hedge", length: 10, width: 5, difficult: true }, kind: "region", point: { x: 0, y: 0 } }, { entry: { name: "Hedge", length: 10, width: 5, difficult: true }, kind: "region", point: { x: 100, y: 0 } }];
+    const cm = await open("Crawling Fire", []);
+    await as(player, cm, "stageCreations", { placements, sceneId: "scene" });
+    const create = scene.createEmbeddedDocuments;
+    let calls = 0;
+    scene.createEmbeddedDocuments = async (...args) => (++calls === 2 ? [] : create.apply(scene, args));
+    const v1 = await op(cm, "apply");
+    const mid = { placed: flag(cm).creationsPlaced, made: scene.made.length, log: flag(cm).log.some(line => /Placed/.test(line)) };
+    scene.createEmbeddedDocuments = create;
+    const v2 = await op(cm, "apply");
+    out["hold:creations"] = { first: v1.status, mid, second: v2.status, made: scene.made.length, placed: flag(cm).creationsPlaced };
+    // (A step with nothing to read back — the tracker — throws: the GM says whether it happened.)
+    const sc = await open("Scorching Column", []);
+    const makeItems = actor.createEmbeddedDocuments;
+    actor.createEmbeddedDocuments = async () => { actor.createEmbeddedDocuments = makeItems; throw new Error("lost connection"); };
+    const u1 = await op(sc, "apply");
+    const u2 = await op(sc, "apply");
+    const u3 = await op(sc, "reconcile", { choice: "again", key: u2.steps?.[0] });
+    out["hold:unknown"] = { first: u1.status, second: u2.status, steps: u2.steps, third: u3.status, status: flag(sc).status };
 }
 
 console.log(JSON.stringify(out));

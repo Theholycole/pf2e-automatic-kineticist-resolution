@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const fixtures = existsSync(new URL("../.cache/kineticist-items.json", import.meta.url));
-const out = fixtures ? JSON.parse(execFileSync(process.execPath, [new URL("./support/batch-1-run.mjs", import.meta.url).pathname], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n").at(-1)) : null;
+const out = fixtures ? JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL("./support/batch-1-run.mjs", import.meta.url))], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\n").at(-1)) : null;
 const t = (name, fn) => test(name, { skip: !fixtures && "run node tools/export-fixtures.mjs first" }, fn);
 
 t("the card's creatures are checked before anything: a deleted token, a changed actor, a linked actor twice, the printed limit", () => {
@@ -56,4 +57,19 @@ t("the placed area is the user's own for this card; cleanup deletes only Regions
 
 t("creations are staged by the owner and made once by the GM's Apply on the card's scene; Cancel makes nothing", () => {
     assert.deepEqual(out.creations, { wrongScene: "refused", staged: "staged", beforeApply: 0, applied: "applied", onCardScene: 1, onViewedScene: 0, placed: true, afterCancel: "refused" });
+});
+
+t("Astra's hold on 480d4f1: secrecy read at each step, a lost ledger stops everything, a landed-then-thrown change isn't replayed, a swapped token isn't hit", () => {
+    assert.deepEqual(out["hold:hide"], { first: "applied", second: "refused", hp: [40, 40], publicName: false, damageWhispers: [2, 0], gmNote: false });
+    assert.deepEqual(out["hold:lost"], { first: "stopped", second: "stopped", hp: [50, 50], publicName: false, damageWhispers: [], gmNote: true });
+    assert.deepEqual(out["hold:lateThrow"], { first: "applied", second: "refused", hp: [40, 40], publicName: null, damageWhispers: [0, 0], gmNote: false });
+    assert.deepEqual(out["hold:swap"], { first: "partial", second: "incomplete", hp: [50, 40], publicName: null, damageWhispers: [0], gmNote: false });
+    assert.deepEqual(out["hold:unknown"], { first: "reconcile", second: "reconcile", steps: ["tracker"], third: "applied", status: "applied" });
+});
+
+t("Astra's hold: Ocean's Balm's single target; failed healing holds its Effect and immunity until it lands; one claim per Region; creations made once each", () => {
+    assert.deepEqual(out["hold:pair"], { first: "applied", second: "refused", hp: [56, 50], immunities: 1, excluded: [false, true] });
+    assert.deepEqual(out["hold:failed"], { first: "partial", second: "applied", hp: [56, 50], immunities: 1, excluded: [false] });
+    assert.deepEqual(out["hold:race"], { results: ["updated", "refused"], bound: ["Scene.scene.Region.simultaneous", null] });
+    assert.deepEqual(out["hold:creations"], { first: "partial", mid: { placed: false, made: 1, log: false }, second: "applied", made: 2, placed: true });
 });
