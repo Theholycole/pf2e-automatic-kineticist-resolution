@@ -110,12 +110,14 @@ export async function applyCondition(actor, change, context) {
         if (!condition) throw new Error(`PF2e has no "${change.slug}" condition.`);
         const source = condition.toObject();
         if (change.value != null && source.system?.value) source.system.value.value = change.value;
+        // (Tagged with what gave it — a stance's save — so "already affected" can be read.)
+        if (change.flags) source.flags = foundry.utils.mergeObject(source.flags ?? {}, { [MODULE_ID]: change.flags });
         const [created] = await actor.createEmbeddedDocuments("Item", [source]);
         return created ?? null;
     }
     const label = `${change.slug.replace(/(^|-)([a-z])/g, (_, dash, letter) => `${dash ? " " : ""}${letter.toUpperCase()}`)}${change.value != null ? ` ${change.value}` : ""}`;
     return createEffect(actor, { name: `${context.plan?.source?.name ?? "Impulse"}: ${label}`, conditions: [{ slug: change.slug, value: change.value }], duration,
-        flags: { kind: "condition", linkedTo: duration.kind === "linked" ? duration.to : null, areaBound: duration.kind === "area" ? context.regionUuid ?? true : null, escapeDc: duration.kind === "escape" ? context.dc : null } }, context);
+        flags: { ...(change.flags ?? {}), kind: "condition", linkedTo: duration.kind === "linked" ? duration.to : null, areaBound: duration.kind === "area" ? context.regionUuid ?? true : null, escapeDc: duration.kind === "escape" ? context.dc : null } }, context);
 }
 
 /** The shared damage roll from a card's stored JSON, altered by a multiplier (PF2e's own half/double). */

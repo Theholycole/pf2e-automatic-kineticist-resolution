@@ -11,7 +11,7 @@ import { startTracker } from "./tracker.js";
 import { endKineticAura, applyStance, kineticAuraOf } from "./aura.js";
 import { rollImpulseDamage } from "./rolls.js";
 import { placeCreations, commitCreations } from "./creations.js";
-import { resolveSpellEquivalent } from "./spells.js";
+import { resolveSpellEquivalent, RESOLVED } from "./spells.js";
 import { applyArmor } from "./armor.js";
 import { blastFamily, renderBlast, blastOps, matterAttack } from "./blast.js";
 import { castAsSpell, spellLost, shapedComponents, shapedRaw, attackDefense, spellLikeView } from "./spell-like.js";
@@ -191,7 +191,24 @@ function junctionUsed(actor) {
     // ("You can gain only one impulse junction per round": rounds exist in an encounter; outside one there's no limit to track.)
     if (!game.combat?.started) return false;
     const key = roundKey(game.combat, game.time.worldTime);
-    return actor?.flags?.[MODULE_ID]?.junctionRound === key;
+    return actor?.flags?.[MODULE_ID]?.junctionGrant?.round === key || actor?.flags?.[MODULE_ID]?.junctionRound === key;
+}
+
+/**
+ * At settlement, the round's one impulse junction reserved on the kineticist for this card (one per actor at a time): false — and why — when
+ * another card already gained it this round. Outside an encounter there's no round to limit.
+ */
+async function reserveJunction(actor, state) {
+    if (!game.combat?.started) return { granted: true };
+    const round = roundKey(game.combat, game.time.worldTime);
+    return inCardTurn(`junction:${actor.uuid}`, async () => {
+        const grant = actor.flags?.[MODULE_ID]?.junctionGrant;
+        if ((grant?.round === round && grant.card !== state.id) || (!grant && actor.flags?.[MODULE_ID]?.junctionRound === round)) return { granted: false, why: "another impulse already gained this round's impulse junction" };
+        await actor.setFlag(MODULE_ID, "junctionGrant", { round, card: state.id });
+        const stored = actor.flags?.[MODULE_ID]?.junctionGrant;
+        if (stored?.round !== round || stored.card !== state.id) throw new Error("the impulse junction couldn't be reserved");
+        return { granted: true };
+    });
 }
 
 // ---------------------------------------------------------------- the GM's operations
@@ -419,7 +436,7 @@ const OPS = {
     async create({ state }) {
         const actor = fromUuidSync(state.sourceActorUuid);
         // (A new card starts open and empty of results, whatever the asking client sent.)
-        Object.assign(state, { status: "open", receipts: {}, pending: null, log: [], missing: [], failures: [], ledgerId: null, secretIds: [], creationsPlaced: false, stagedCreations: null, spellResolved: false, spellLog: null, regionUuid: null });
+        Object.assign(state, { status: "open", receipts: {}, pending: null, log: [], missing: [], failures: [], ledgerId: null, secretIds: [], creationsPlaced: false, stagedCreations: null, spellResolved: false, spellOutcome: null, spellLog: null, regionUuid: null });
         const rows = [];
         admitRows(state, rows, state.targets.map(entry => ({ ...entry, secret: entry.secret || isHiddenToken(entry.tokenUuid) })));
         state.targets = rows.filter(row => !row.secret);
@@ -466,12 +483,21 @@ const OPS = {
     /** A spell-equivalent through the spell module; repeatable (a wall's region drawn and selected first, then again). */
     async spell(payload, userId, card) {
         const { message, state } = card;
+        // (Checked at dispatch, on the card as stored: lost to a flat check or a counterspell, or already resolved.)
+        const why = spellRefusal(state, message);
+        if (why) { tellUser(userId, `${state.itemName}: ${why}.`); return { status: "refused", reason: why }; }
         const actor = await fromUuid(state.sourceActorUuid);
+        if (!actor) return { status: "refused", reason: "the kineticist is gone" };
         const item = await fromUuid(state.itemUuid).catch(() => null);
-        const { map: targets } = await documentsFor(card.rows().filter(row => !row.excluded));
-        const log = await resolveSpellEquivalent(actor, state.plan, { sourceActor: actor, item, plan: state.plan, instanceId: state.id, targets, shapeMessageId: spellLikeView(message) ? message.id : null }, state);
-        await message.update({ [`flags.${MODULE_ID}.card.spellLog`]: log.join(" "), [`flags.${MODULE_ID}.card.spellResolved`]: !/couldn't|by hand|no automatic/.test(log.join(" ")) });
-        return { status: "spell", log };
+        const rows = card.rows().filter(row => !row.excluded);
+        const { map: targets } = await documentsFor(rows);
+        const result = await resolveSpellEquivalent(actor, state.plan, { sourceActor: actor, item, plan: state.plan, instanceId: state.id, targets, rows, shapeMessageId: spellLikeView(message) ? message.id : null }, state);
+        if (!result) return { status: "refused", reason: "it has no spell" };
+        state.spellOutcome = result.outcome;
+        state.spellResolved = RESOLVED.has(result.outcome);
+        state.spellLog = result.line;
+        if (!(await card.save())) notifyError(state.itemName, new Error(`the spell's outcome (${result.outcome}) couldn't be recorded on the card`));
+        return { status: result.outcome, log: [result.line] };
     },
     async cancel(payload, userId, card) {
         card.state.status = "cancelled";
@@ -507,6 +533,17 @@ const OPS = {
     },
     ...blastOps
 };
+
+/** Why the spell can't be resolved now (null: it can). */
+function spellRefusal(state, message) {
+    if (!state.plan?.resolution?.spell?.uuid) return "it has no spell";
+    if (state.status === "cancelled") return "the card was cancelled";
+    if (!["open", "applied"].includes(state.status)) return "the card is being applied";
+    if (state.disrupted) return "the impulse was lost to the stupefied flat check";
+    if (state.countsAs === "spell" && spellLost(message)) return `the impulse was lost (${spellLost(message)?.reason ?? "countered"})`;
+    if (RESOLVED.has(state.spellOutcome) || (state.spellOutcome === undefined && state.spellResolved)) return "the spell was already resolved";
+    return null;
+}
 
 /** Other modules' card operations (creations, spells): registered at load to keep imports one-way. */
 export function registerOp(name, handler) { OPS[name] = handler; }
@@ -737,13 +774,17 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     if (r.tempHp && !r.modes) changes.push({ op: "tempHp", target: "source", amount: r.tempHp.amount });
     const notes = [];
     // Junctions the kineticist accepted.
-    for (const element of state.junctions.accepted ?? []) {
-        const offer = state.junctions.offers.find(entry => entry.element === element);
-        if (!offer?.change) continue;
+    // (One per round: a composite impulse's offers are alternatives — one is chosen.)
+    const accepted = (state.junctions.accepted ?? []).map(element => state.junctions.offers.find(entry => entry.element === element && !entry.native)).filter(Boolean);
+    if (accepted.length > 1) missing.push({ rowId: null, text: "choose one impulse junction (only one per round)" });
+    const junctionChanges = [];
+    for (const offer of accepted.slice(0, 1)) {
+        if (!offer.change) continue;
         const change = clone(offer.change);
         if (change.effect?.generated === "metal-junction") change.effect.flags = { retaliation: { ...change.effect.retaliation, type: state.junctions.choices?.metal ?? "piercing" } };
-        if (change.op === "move") { notes.push("Water impulse junction: move the chosen creature 5 feet (10 in water) — use the target's push button."); continue; }
-        changes.push(change);
+        if (change.op === "move") { junctionChanges.push({ key: `junction:${offer.element}`, note: "Water impulse junction: move the chosen creature 5 feet (10 in water) — use the target's push button." }); continue; }
+        if (change.op === "note") { junctionChanges.push({ key: `junction:${offer.element}`, note: `${offer.label}.` }); continue; }
+        junctionChanges.push({ key: `junction:${offer.element}`, change });
     }
     if (changes.some(change => change.op === "damage" && change.amount == null && !change.components) && !state.damage?.json) missing.push({ rowId: null, text: "roll the damage first" });
     if (missing.length) {
@@ -756,7 +797,19 @@ async function applyCard(card, { choice = null, key = null } = {}) {
         areaCenter: plan.targeting.area && ["burst", "cylinder"].includes(plan.targeting.area.type) && state.areaCenter?.x != null ? state.areaCenter : null, answers: state.answers, countsAs: state.countsAs };
     // The steps, each with its record key: the changes, then what acts on the scene or the kineticist.
     const steps = keyChanges(changes).map(({ key, change }) => ({ key, change, run: async () => [await applyChange(change, context)] }));
-    if (state.junctions.accepted?.length) steps.push({ key: "junction-round", run: async () => { await sourceActor.setFlag(MODULE_ID, "junctionRound", roundKey(game.combat, game.time.worldTime)); return []; } });
+    // (The round's junction reserved when the card settles, then gained — or, already gained by another card this round, not.)
+    if (accepted.length) {
+        steps.push({ key: "junction-round", retrySafe: true, run: async () => {
+            const { granted, why } = await reserveJunction(sourceActor, state);
+            state.junctionGranted = granted;
+            return granted ? [] : [`Impulse junction not gained: ${why}.`];
+        } });
+        for (const entry of junctionChanges) steps.push({ key: entry.key, change: entry.change ?? null, run: async () => {
+            if (!state.receipts?.["junction-round"]) throw new Error("the round's impulse junction wasn't reserved");
+            if (!state.junctionGranted) return [];
+            return entry.change ? [await applyChange(entry.change, context)] : [entry.note];
+        } });
+    }
     if (r.kind === "stance" || plan.lifecycle.stance) steps.push({ key: "stance", run: () => applyStance(sourceActor, plan, context, state) });
     if (r.armor) steps.push({ key: "armor", run: () => applyArmor(sourceActor, plan, context) });
     // (Creations keep their own record of each one made: a retry makes only the rest.)
@@ -941,7 +994,7 @@ function cardHTML(message, state) {
     // (Creations: the owner stages their points on the card's scene; they're made when the GM applies, or confirms after.)
     const staging = owner && !state.creationsPlaced && ["open", "applied"].includes(state.status);
     if (r.creations?.length) parts.push(`<p>Creations: ${r.creations.map(entry => escapeHTML(creationText(entry))).join("; ")} ${state.creationsPlaced ? "✓ placed" : `${state.stagedCreations?.length ? `(${state.stagedCreations.length} staged) ` : ""}${staging ? `<button type="button" data-kin="place-creations">${state.stagedCreations?.length ? "Place again" : "Place creations"}</button>` : ""}${gm && state.status === "applied" && state.stagedCreations?.length ? ` <button type="button" data-kin="confirm-creations">Make the staged creations (GM)</button>` : ""}`}</p>`);
-    if (r.spell) parts.push(`<p>Has the effects of <strong>${escapeHTML(r.spell.name)}</strong> (rank ${r.spell.rank}, class DC ${escapeHTML(state.dc)})${r.spell.adjustments?.length ? `: ${r.spell.adjustments.map(escapeHTML).join(" ")}` : ""}. ${owner && ["open", "applied"].includes(state.status) ? `<button type="button" data-kin="resolve-spell">Resolve the spell</button>` : ""}${state.spellLog ? ` <em>${escapeHTML(state.spellLog)}</em>` : ""}</p>`);
+    if (r.spell) parts.push(`<p>Has the effects of <strong>${escapeHTML(r.spell.name)}</strong> (rank ${r.spell.rank}, class DC ${escapeHTML(state.dc)})${r.spell.adjustments?.length ? `: ${r.spell.adjustments.map(escapeHTML).join(" ")}` : ""}. ${owner && !spellRefusal(state, message) ? `<button type="button" data-kin="resolve-spell">${state.spellOutcome ? "Resolve the spell again" : "Resolve the spell"}</button>` : ""}${state.spellLog ? ` <em>${escapeHTML(state.spellLog)}</em>` : ""}</p>`);
     if (r.counteract) parts.push(`<p>Counteract: modifier class DC − 10 (${(state.dc ?? 10) - 10}), rank ${r.counteract.rank}${r.counteract.selfOnlyUnless ? " — protects only you unless a critical success" : ""}. ${owner && !locked ? `<button type="button" data-kin="counteract">Roll counteract</button>` : ""}${state.counteract ? ` → <strong>${escapeHTML(state.counteract.text)}</strong>` : ""}</p>`);
     if (r.summon) parts.push(`<p>Summon: a common elemental of level ${r.summon.maxLevel} or lower${r.summon.replacesFamiliar ? ", in your familiar's space (the familiar disappears)" : ""}. ${owner && !locked && !state.summoned ? `<button type="button" data-kin="summon">Choose and summon</button>` : state.summoned ? `✓ ${escapeHTML(state.summoned)}` : ""}</p>`);
     if (r.armor) parts.push(`<p>Armor: AC +${r.armor.acBonus}, Dex cap +${r.armor.dexCap}, check penalty ${r.armor.checkPenalty}, Speed penalty ${r.armor.speedPenalty} ft, Str ${r.armor.strength}, ${escapeHTML(r.armor.group ?? "")}${r.armor.shield ? `; ${escapeHTML(r.armor.shield.base)} in a free hand` : ""}.</p>`);
@@ -1060,7 +1113,8 @@ function bindCard(message, element, state) {
     handle('[data-kin="mode"]', node => requestOp("update", { messageId: message.id, patch: { mode: node.dataset.label, damage: null } }));
     handle('[data-kin="area-choice"]', node => requestOp("update", { messageId: message.id, patch: { areaChoice: Number(node.dataset.index) } }));
     handle('[data-kin="caster-choice"]', node => requestOp("update", { messageId: message.id, patch: { answers: { casterChoice: node.dataset.value } } }));
-    handle('[data-kin="junction"]', node => requestOp("update", { messageId: message.id, patch: { junctions: { accepted: node.checked ? [...new Set([...(state.junctions.accepted ?? []), node.dataset.element])] : (state.junctions.accepted ?? []).filter(e => e !== node.dataset.element) } } }));
+    // (One junction per round: choosing one replaces another.)
+    handle('[data-kin="junction"]', node => requestOp("update", { messageId: message.id, patch: { junctions: { accepted: node.checked ? [node.dataset.element] : [] } } }));
     handle('[data-kin="junction-choice"]', node => requestOp("update", { messageId: message.id, patch: { junctions: { choices: { [node.dataset.element]: node.value } } } }));
     handle('[data-kin="use-region"]', () => useLatestRegion(message, state));
     handle('[data-kin="place-creations"]', () => placeCreations(message, state));

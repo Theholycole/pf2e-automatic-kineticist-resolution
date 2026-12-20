@@ -93,10 +93,31 @@ export function distanceBetween(a, b) {
     try {
         const ta = a?.object ?? a, tb = b?.object ?? b;
         // (A plain position — a move's destination — has no placeable: measure centre to centre on the grid.)
-        if (ta?.distanceTo && tb?.document) return ta.distanceTo(tb);
-        const centre = t => t.center ?? { x: t.x + Number(t.width ?? 1) * canvas.grid.size / 2, y: t.y + Number(t.height ?? 1) * canvas.grid.size / 2 };
-        return canvas.grid.measurePath([centre(ta), centre(tb)]).distance;
+        if (ta?.distanceTo && tb?.document && ta.scene === canvas.scene) return ta.distanceTo(tb);
+        // (The tokens' own scene's grid: an event on a scene the GM isn't viewing.)
+        const own = (tb?.parent ?? ta?.parent)?.grid;
+        const grid = typeof own?.measurePath === "function" ? own : canvas.grid;
+        const centre = t => t.center ?? { x: t.x + Number(t.width ?? 1) * grid.size / 2, y: t.y + Number(t.height ?? 1) * grid.size / 2 };
+        return grid.measurePath([centre(ta), centre(tb)]).distance;
     } catch (_) { return null; }
+}
+
+/**
+ * Is a place (a token, or {x, y, elevation, width, height, parent}) within a token's kinetic aura? The same scene, the horizontal distance
+ * on the grid and the height difference combined as the grid counts diagonals (every second one 10 feet), from the holder where it is now.
+ */
+export function auraContains(holderToken, place) {
+    const holder = holderToken?.document ?? holderToken;
+    if (!holder || !place) return false;
+    if (place.parent && holder.parent && place.parent.id !== holder.parent.id) return false;
+    const actor = holder.actor;
+    const radius = Number(actor?.flags?.system?.kineticist?.auraRadius ?? actor?.auras?.get?.("kinetic-aura")?.radius ?? 10);
+    const flat = distanceBetween({ x: holder.x, y: holder.y, width: holder.width, height: holder.height }, place);
+    if (flat == null) return false;
+    const rise = Math.abs(Number(place.elevation ?? 0) - Number(holder.elevation ?? 0));
+    const step = Number(holder.parent?.grid?.distance ?? canvas?.grid?.distance ?? 5) || 5;
+    const a = Math.round(flat / step), b = Math.round(rise / step);
+    return (Math.max(a, b) + Math.floor(Math.min(a, b) / 2)) * step <= radius;
 }
 
 /** Is a token within an actor's kinetic aura (the Aura rule's radius, from the aura's centre)? */

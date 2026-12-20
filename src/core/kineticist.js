@@ -74,6 +74,21 @@ export function overflowEndsAura(plan) {
     return Boolean(plan?.kineticist?.overflow);
 }
 
+/**
+ * A stance that hangs on the kinetic aura: one the module made for an impulse, or PF2e's "Stance: X" where X is an impulse the actor has (its
+ * origin an impulse). Another class's stance (Mountain Stance) doesn't end with the aura.
+ */
+export function isImpulseStance(item, actor = item?.actor) {
+    if (!isStanceEffect(item)) return false;
+    const flags = item.flags?.["pf2e-automatic-kineticist-resolution"];
+    if (flags?.stance || flags?.kind === "stance") return true;
+    const origin = item.system?.context?.origin;
+    if ((origin?.rollOptions ?? []).includes("origin:item:trait:impulse")) return true;
+    const name = String(item.name ?? "").replace(/^Stance:\s*/, "").trim().toLowerCase();
+    const traits = feat => feat?.system?.traits?.value ?? [];
+    return [...(actor?.itemTypes?.feat ?? [])].some(feat => traits(feat).includes("impulse") && String(feat.name).trim().toLowerCase() === name);
+}
+
 /** A stance Effect's identity: PF2e's "Stance: …" Effects and the module's generated ones. */
 export function isStanceEffect(item) {
     const name = String(item?.name ?? "");

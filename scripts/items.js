@@ -3,7 +3,7 @@
 // (and attack modifier) when the element is one of its kinetic elements and that's better. Cast through the spell module.
 import { MODULE_ID, escapeHTML, notifyError, classDC } from "./utils.js";
 import { readElementalSpellActivation, elementalSpellStatistics } from "../src/reader/items.js";
-import { castSpellAt } from "./spells.js";
+import { castSpellAt, spellSpent } from "./spells.js";
 import { ELEMENTS } from "../src/core/kineticist.js";
 
 const today = () => Math.floor(Number(game.time.worldTime ?? 0) / 86400);
@@ -42,9 +42,11 @@ export async function castElementalSpell(item, activation = readElementalSpellAc
     const impulse = actor.getStatistic?.("impulse");
     const stats = elementalSpellStatistics(activation, element, { kineticElements, impulseAttack: impulse?.check?.mod ?? null, impulseDc: impulse?.dc?.value ?? classDC(actor) });
     const spell = activation.spells[element];
-    await item.update({ [`flags.${MODULE_ID}.attunedElement`]: element, [`flags.${MODULE_ID}.elementalSpellDay`]: today() });
+    await item.update({ [`flags.${MODULE_ID}.attunedElement`]: element });
     const note = `spell attack +${stats.attack}${stats.usesImpulse.dc || stats.usesImpulse.attack ? ", the kineticist's impulse statistics" : ", the item's statistics"}; it gains the ${element} trait`;
-    const line = await castSpellAt(actor, { uuid: spell.uuid, name: spell.name, rank: activation.rank, dc: stats.dc, targets: [...game.user.targets], note });
+    const { outcome, line } = await castSpellAt(actor, { uuid: spell.uuid, name: spell.name, rank: activation.rank, dc: stats.dc, targets: [...game.user.targets], note });
+    // (The day is spent only by a cast that went through — opened, applied, or posted to cast by hand; a cancelled or failed one leaves it.)
+    if (spellSpent(outcome)) await item.update({ [`flags.${MODULE_ID}.elementalSpellDay`]: today() });
     await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor }), content: `<p><strong>${escapeHTML(item.name)}</strong> — ${escapeHTML(activation.label)}: ${escapeHTML(line)}</p>` });
-    return { element, stats, line };
+    return { element, stats, outcome, line };
 }

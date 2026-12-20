@@ -3,8 +3,8 @@
 // Stance aura triggers: damage or saves when a creature enters the aura, starts or ends its turn in it (Thermal Nimbus, Crowned in Tempest's Fury,
 // Drifting Pollen), the kineticist's own start-of-turn options (Steam Knight's steam), and the start-of-turn prompts (Final Gate, Effortless
 // Impulse, Imperious Aura). Only the active GM acts; hooks return at once when no kineticist with a stance or aura is on the scene.
-import { MODULE_ID, escapeHTML, isActiveGM, notifyError, inKineticAura, componentsFormula, classDC, DamageRollClass, degreeKey } from "./utils.js";
-import { isStanceEffect, KINETIC_AURA_UUID } from "../src/core/kineticist.js";
+import { MODULE_ID, escapeHTML, isActiveGM, notifyError, inKineticAura, auraContains, componentsFormula, classDC, DamageRollClass, degreeKey } from "./utils.js";
+import { isStanceEffect, isImpulseStance, KINETIC_AURA_UUID } from "../src/core/kineticist.js";
 import { resolveAuraTrigger } from "../src/core/resolve.js";
 import { applyChanges, createEffect } from "./apply.js";
 import { trackersOf } from "./tracker.js";
@@ -49,10 +49,11 @@ export async function onDeleteItem(item) {
     if (!isActiveGM() || !isKineticAura(item)) return;
     const actor = item.actor;
     if (!actor) return;
-    const ending = [...actor.itemTypes.effect.filter(isStanceEffect), ...trackersOf(actor).filter(tracker => tracker.flags[MODULE_ID].endsWithAura)];
+    // (Only what depends on the aura: impulse stances, aura-bound impulses. Another class's stance stays.)
+    const ending = [...actor.itemTypes.effect.filter(effect => isImpulseStance(effect, actor)), ...trackersOf(actor).filter(tracker => tracker.flags[MODULE_ID].endsWithAura)];
     if (ending.length) await actor.deleteEmbeddedDocuments("Item", [...new Set(ending.map(entry => entry.id))]).catch(error => notifyError("Ending the stances", error));
     // (Extract Element's matter is in the aura: its Effects on other creatures end too.)
-    for (const token of canvas.scene?.tokens ?? []) {
+    for (const token of game.scenes?.contents?.flatMap?.(scene => [...(scene.tokens ?? [])]) ?? canvas.scene?.tokens ?? []) {
         const extracted = token.actor?.itemTypes?.effect?.filter(effect => effect.flags?.[MODULE_ID]?.sourceActor === actor.uuid && (effect.flags[MODULE_ID].endsWithSourceAura || /Extracted/.test(effect.name))) ?? [];
         if (extracted.length) await token.actor.deleteEmbeddedDocuments("Item", extracted.map(entry => entry.id)).catch(() => null);
     }
@@ -67,15 +68,31 @@ export async function onCreateItem(item) {
         const ending = trackersOf(actor).filter(tracker => (tracker.flags[MODULE_ID].ends ?? []).includes("aura-activated"));
         if (ending.length) await actor.deleteEmbeddedDocuments("Item", ending.map(entry => entry.id)).catch(() => null);
     }
+    // (A stance whose aura acts on the creatures already in it when it begins — Drifting Pollen: each one in the aura then.)
+    const triggers = item.flags?.[MODULE_ID]?.triggers ?? [];
+    if (item.type === "effect" && triggers.some(trigger => (trigger.events ?? []).includes("stance")) && kineticAuraOf(actor) && game.settings?.get?.(MODULE_ID, "auraTriggers") !== false) {
+        for (const holderToken of actor.getActiveTokens?.(false, true) ?? []) {
+            const holder = { token: holderToken, actor, effect: item, triggers };
+            for (const token of holderToken.parent?.tokens ?? []) {
+                if (token.id === holderToken.id || !token.actor || !auraContains(holderToken, footprint(token))) continue;
+                for (const trigger of triggers) if ((trigger.events ?? []).includes("stance")) await triggerCard(holder, trigger, token, "is in the aura as the stance begins").catch(error => notifyError("An aura trigger", error));
+            }
+        }
+    }
     if (item.type === "condition" && item.slug === "unconscious" && kineticAuraOf(actor)) await endKineticAura(actor, "knocked out");
 }
 
 // ---------------------------------------------------------------- aura triggers
 
-/** The kineticists on the scene with a stance that has aura triggers (cheap: their Effects' flags). */
-function triggerHolders() {
+/** A token's place: where it is, or where it was (a move's start, from preUpdateToken). */
+function footprint(token, at = null) {
+    return { x: at?.x ?? token.x, y: at?.y ?? token.y, elevation: Number(at?.elevation ?? token.elevation ?? 0), width: token.width, height: token.height, parent: token.parent };
+}
+
+/** The kineticists on a scene (the event's, never the one being viewed) with a stance that has aura triggers (cheap: their Effects' flags). */
+function triggerHolders(scene) {
     const out = [];
-    for (const token of canvas.scene?.tokens ?? []) {
+    for (const token of scene?.tokens ?? []) {
         const actor = token.actor;
         if (!actor?.itemTypes?.effect?.length) continue;
         for (const effect of actor.itemTypes.effect) {
@@ -89,35 +106,51 @@ function triggerHolders() {
 /** The start or end of a combatant's turn (updateCombat). */
 export async function onTurnChange(combat, changes) {
     if (!isActiveGM() || !("turn" in changes || "round" in changes)) return;
-    const holders = triggerHolders();
+    // (The encounter's own scene: a turn in another scene's combat never reaches this scene's auras.)
+    const holders = triggerHolders(combat.scene ?? null);
     const promptActors = startOfTurnPromptActors(combat);
     if (!holders.length && !promptActors.length) return;
     const current = combat.combatant?.token;
-    const previous = combat.previous?.tokenId ? combat.scene?.tokens.get(combat.previous.tokenId) ?? canvas.scene?.tokens.get(combat.previous.tokenId) : null;
+    const previous = combat.previous?.tokenId ? combat.scene?.tokens?.get(combat.previous.tokenId) ?? null : null;
     for (const holder of holders) for (const trigger of holder.triggers) {
         try {
             const events = trigger.events ?? (trigger.event ? [trigger.event] : []);
             if (events.includes("source-turn-start") && current?.actor?.id === holder.actor.id) await triggerCard(holder, trigger, null, "At the start of your turn (free action)");
-            if (events.includes("turn-start") && current && current.id !== holder.token.id && inKineticAura(holder.token, current)) await triggerCard(holder, trigger, current, "starts its turn in the aura");
-            if (events.includes("turn-end") && previous && previous.id !== holder.token.id && inKineticAura(holder.token, previous)) await triggerCard(holder, trigger, previous, "ends its turn in the aura");
+            if (events.includes("turn-start") && current && current.id !== holder.token.id && auraContains(holder.token, footprint(current))) await triggerCard(holder, trigger, current, "starts its turn in the aura");
+            if (events.includes("turn-end") && previous && previous.id !== holder.token.id && auraContains(holder.token, footprint(previous))) await triggerCard(holder, trigger, previous, "ends its turn in the aura");
         } catch (error) { notifyError("An aura trigger", error); }
     }
     for (const actor of promptActors) await startOfTurnPrompt(actor).catch(error => notifyError("A start-of-turn prompt", error));
 }
 
-/** A token moved: did it enter a kineticist's aura? (Thermal Nimbus, Crowned in Tempest's Fury, Drifting Pollen: "enters".) */
-export async function onTokenMove(tokenDocument, changes) {
-    if (!isActiveGM() || !("x" in changes || "y" in changes)) return;
-    const holders = triggerHolders();
+/**
+ * A token moved (across the floor or up and down): did it enter a kineticist's aura (Thermal Nimbus, Crowned in Tempest's Fury, Drifting Pollen:
+ * "enters"), or move on its ground (Winter Sleet: "moves on the ice")? Its start and end compared with the aura where the holder is now, on the
+ * token's own scene, level and elevation counted — a holder that moved doesn't leave stale membership behind.
+ */
+export async function onTokenMove(tokenDocument, changes, options = {}) {
+    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes) || options?.[MODULE_ID]?.forcedMovement) return;
+    const holders = triggerHolders(tokenDocument.parent);
     if (!holders.length) return;
+    const from = options?.[MODULE_ID]?.from ?? null;
+    if (!from) return;
+    // (The destination from the changes: an animated move's document can still hold the old position.)
+    const to = footprint(tokenDocument, { x: changes.x ?? tokenDocument.x, y: changes.y ?? tokenDocument.y, elevation: changes.elevation ?? tokenDocument.elevation });
+    const start = footprint(tokenDocument, from);
+    const action = String(changes.movementAction ?? tokenDocument.movementAction ?? "").toLowerCase();
     for (const holder of holders) {
         if (holder.token.id === tokenDocument.id) continue;
-        const was = tokenDocument.flags?.[MODULE_ID]?.inAura?.[holder.token.id] ?? false;
-        // (The destination from the changes: an animated move's document can still hold the old position.)
-        const now = inKineticAura(holder.token, { x: changes.x ?? tokenDocument.x, y: changes.y ?? tokenDocument.y, width: tokenDocument.width, height: tokenDocument.height, parent: tokenDocument.parent });
-        if (was !== now) await tokenDocument.setFlag(MODULE_ID, `inAura.${holder.token.id}`, now).catch(() => null);
-        if (!now || was) continue;
-        for (const trigger of holder.triggers) if ((trigger.events ?? []).includes("enter")) await triggerCard(holder, trigger, tokenDocument, "enters the aura").catch(error => notifyError("An aura trigger", error));
+        const was = auraContains(holder.token, start);
+        const now = auraContains(holder.token, to);
+        for (const trigger of holder.triggers) {
+            const events = trigger.events ?? [];
+            if (events.includes("enter") && now && !was) await triggerCard(holder, trigger, tokenDocument, "enters the aura").catch(error => notifyError("An aura trigger", error));
+            // (Moving on the aura's ground: a move that starts or ends in it, across the floor — not a Crawl (a Step is the GM's to skip).)
+            if (events.includes("move-in-aura") && (now || was) && (start.x !== to.x || start.y !== to.y)) {
+                if ((trigger.exceptActions ?? []).includes(action)) continue;
+                await triggerCard(holder, trigger, tokenDocument, `moves in the aura${(trigger.exceptActions ?? []).includes("step") ? " (not if it Stepped)" : ""}`).catch(error => notifyError("An aura trigger", error));
+            }
+        }
     }
 }
 
@@ -130,7 +163,9 @@ async function triggerCard(holder, trigger, token, why) {
         if (hits[key] === round) return;
         await holder.effect.setFlag(MODULE_ID, `hits.${key}`, round);
     }
-    if (token && trigger.skipIfAffected && token.actor?.itemTypes?.effect?.some(effect => effect.flags?.[MODULE_ID]?.trigger === holder.effect.id)) return;
+    // (Affected: an Effect or condition its save gave — tagged with the stance — still on the creature. Recovered, it saves again.)
+    if (token && trigger.skipIfAffected && [...(token.actor?.itemTypes?.effect ?? []), ...(token.actor?.itemTypes?.condition ?? [])].some(item => item.flags?.[MODULE_ID]?.trigger === holder.effect.id)) return;
+    if (token && trigger.exceptSelf && token.actor?.id === holder.actor.id) return;
     // (Safe Elements: creatures the kineticist designated as immune to the aura's damage and drawbacks.)
     if (token && (trigger.damage || trigger.save || trigger.effect) && (holder.actor.flags?.[MODULE_ID]?.safeElements?.damage ?? []).includes(token.actor?.uuid)) {
         noticeImmunity({ actor: token.actor, token, blocked: holder.effect.name.replace(/^Stance: /, ""), why: `immune to its damage and drawbacks (${holder.actor.name}'s Safe Elements)`, ...(round ? { once: `${holder.effect.id}:${token.id}:${round}` } : {}) });
@@ -157,15 +192,19 @@ export function renderTriggerCard(message, html) {
     if (data.status !== "open") { element.innerHTML = `<p><em>${escapeHTML(data.status)}.</em></p>`; root.appendChild(element); return; }
     if (!game.user.isGM) return;
     const targets = data.targetTokenUuid ? [data.targetTokenUuid] : null;
-    element.innerHTML = `${data.trigger.save ? `<button type="button" data-kin="trigger-save">Roll save and apply</button>` : ""}${data.trigger.damage && !data.trigger.save ? `<button type="button" data-kin="trigger-apply">Apply damage</button>` : ""}${data.trigger.effect ? `<button type="button" data-kin="trigger-apply">Apply ${escapeHTML(data.trigger.effect.name)}</button>` : ""}${!targets ? `<button type="button" data-kin="trigger-targets">Apply to targeted creatures</button>` : ""} <button type="button" data-kin="trigger-skip">Skip</button>`;
+    const alternative = data.trigger.save?.alternative;
+    element.innerHTML = `${data.trigger.save ? `<button type="button" data-kin="trigger-save">Roll ${escapeHTML(label(data.trigger.save.statistic))} and apply</button>` : ""}${alternative ? `<button type="button" data-kin="trigger-save-alt">Roll ${escapeHTML(label(alternative))} and apply</button>` : ""}${data.trigger.damage && !data.trigger.save ? `<button type="button" data-kin="trigger-apply">Apply damage</button>` : ""}${data.trigger.effect ? `<button type="button" data-kin="trigger-apply">Apply ${escapeHTML(data.trigger.effect.name)}</button>` : ""}${!targets ? `<button type="button" data-kin="trigger-targets">Apply to targeted creatures</button>` : ""} <button type="button" data-kin="trigger-skip">Skip</button>`;
     root.appendChild(element);
     element.querySelector('[data-kin="trigger-save"]')?.addEventListener("click", () => runTrigger(message, { save: true }).catch(error => notifyError("Aura trigger", error)));
+    element.querySelector('[data-kin="trigger-save-alt"]')?.addEventListener("click", () => runTrigger(message, { save: true, statistic: alternative }).catch(error => notifyError("Aura trigger", error)));
     element.querySelectorAll('[data-kin="trigger-apply"]').forEach(node => node.addEventListener("click", () => runTrigger(message, { save: false }).catch(error => notifyError("Aura trigger", error))));
     element.querySelector('[data-kin="trigger-targets"]')?.addEventListener("click", () => runTrigger(message, { save: Boolean(data.trigger.save), targets: [...game.user.targets].map(token => token.document.uuid) }).catch(error => notifyError("Aura trigger", error)));
     element.querySelector('[data-kin="trigger-skip"]')?.addEventListener("click", () => message.update({ [`flags.${MODULE_ID}.trigger.status`]: "skipped" }));
 }
 
-async function runTrigger(message, { save, targets = null }) {
+const label = slug => String(slug ?? "").replace(/^./, letter => letter.toUpperCase());
+
+export async function runTrigger(message, { save, targets = null, statistic: chosen = null }) {
     const data = message.flags[MODULE_ID].trigger;
     const holderToken = await fromUuid(data.holderTokenUuid);
     const holder = holderToken?.actor;
@@ -179,7 +218,9 @@ async function runTrigger(message, { save, targets = null }) {
     for (const token of tokens) {
         let degree = "failure";
         if (save && trigger.save) {
-            const statistic = token.actor.saves?.[trigger.save.statistic] ?? token.actor.getStatistic?.(trigger.save.statistic);
+            // (Winter Sleet: the creature's Acrobatics check or its Reflex save, either against the DC − 2.)
+            const slug = chosen && [trigger.save.statistic, trigger.save.alternative].includes(chosen) ? chosen : trigger.save.statistic;
+            const statistic = token.actor.saves?.[slug] ?? token.actor.skills?.[slug] ?? token.actor.getStatistic?.(slug);
             const dc = (classDC(holder) ?? 10) + Number(trigger.save.adjustment ?? 0);
             const roll = await statistic?.roll({ dc: { value: dc }, origin: holder, extraRollOptions: ["item:trait:impulse"], createMessage: true, skipDialog: true });
             degree = degreeKey(roll?.degreeOfSuccess);
@@ -200,7 +241,7 @@ async function runTrigger(message, { save, targets = null }) {
         const list = resolveAuraTrigger(trigger, { id: token.id }, degree).map(change => change.op === "damage" && !change.components ? change : change.op === "damage" ? { ...change, components: undefined, roll: "shared" } : change);
         if (trigger.effect) list.push({ op: "effect", target: token.id, effect: { ...trigger.effect, flags: { trigger: effect?.id ?? null } } });
         // (Conditions from a stance's save — Drifting Pollen — are linked to the stance so a creature "doesn't attempt a new save if already affected".)
-        changes.push(...list.map(change => change.op === "condition" ? { ...change, duration: change.duration ?? null } : change));
+        changes.push(...list.map(change => change.op === "condition" ? { ...change, duration: change.duration ?? null, flags: { trigger: effect?.id ?? null } } : change));
     }
     const log = await applyChanges(changes, { sourceActor: holder, sourceToken: holderToken, item: null, plan: { source: { name: effect?.name ?? "Aura" }, level: holder.level, traits: [] }, instanceId: effect?.flags?.[MODULE_ID]?.instance ?? null, damageJSON, targets: map, dc: classDC(holder) });
     await message.update({ [`flags.${MODULE_ID}.trigger.status`]: `applied: ${log.join("; ")}` });
