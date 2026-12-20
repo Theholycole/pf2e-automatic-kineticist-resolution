@@ -158,6 +158,8 @@ export async function onAttackMessage(message) {
     if (infusion && !infusion.chain && infusion.twoElement) {
         await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor }), whisper: owners(actor), content: `<p><strong>Two-Element Infusion</strong>: split this blast's damage between ${escapeHTML(infusion.twoElement.join(" and "))} — use “Apply split” on the damage card's module button.</p>` });
     }
+    // (Pacifying Infusion before a blast: PF2e's Elemental Blast doesn't carry the trait — said, for the GM.)
+    if (infusion?.pacifying) await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor }), whisper: [...new Set([...owners(actor), ...ChatMessage.getWhisperRecipients("GM").map(user => user.id)])], content: "<p><strong>Pacifying Infusion</strong>: this blast is nonlethal — a creature it reduces to 0 Hit Points is knocked out instead of dying.</p>" });
     if (infusion && !infusion.chain) await actor.unsetFlag(MODULE_ID, "nextBlast").catch(() => null);
 }
 

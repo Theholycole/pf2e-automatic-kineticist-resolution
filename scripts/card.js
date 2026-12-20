@@ -64,7 +64,7 @@ function targetEntry(token) {
  * Open a resolution card for a use of an impulse.
  * @param {object} args { item, actor, token, message (the impulse's own chat card), targets (tokens) }
  */
-export async function openCard({ item, actor, token = null, message = null, targets = null, repeat = null }) {
+export async function openCard({ item, actor, token = null, message = null, targets = null, repeat = null, season = null }) {
     const plan = repeat ? repeatPlan(planFor(item, actor), repeat) : planFor(item, actor);
     const tokens = [...(targets ?? game.user.targets ?? [])];
     const state = {
@@ -96,6 +96,20 @@ export async function openCard({ item, actor, token = null, message = null, targ
         user: game.user.id
     };
     if (plan.resolution.modes?.length && plan.resolution.modes.some(mode => mode.sharedDamage || mode.save)) state.mode = null;
+    if (plan.resolution.modeChoice?.count > 1) state.modes = [];
+    // (Pacifying Infusion armed: this impulse — the next action — gains the nonlethal trait; with an area, creatures designated with Safe
+    // Elements can be excluded. Used up by this card, whatever comes of it.)
+    if (!repeat && !season && actor.flags?.[MODULE_ID]?.nextBlast?.pacifying) {
+        const safe = [...new Set(Object.values(actor.flags?.[MODULE_ID]?.safeElements ?? {}).flat())];
+        state.pacifying = { safe: plan.targeting.area ? safe : [] };
+        const rest = { ...actor.flags[MODULE_ID].nextBlast };
+        delete rest.pacifying;
+        if (Object.keys(rest).length) await actor.setFlag(MODULE_ID, "nextBlast", rest).catch(() => null);
+        if (typeof actor.unsetFlag === "function") await actor.unsetFlag(MODULE_ID, Object.keys(rest).length ? "nextBlast.pacifying" : "nextBlast").catch(() => null);
+        else if (actor.flags[MODULE_ID].nextBlast) delete actor.flags[MODULE_ID].nextBlast.pacifying;
+    }
+    // (Turn the Wheel of Seasons' next season: its own card — its own creatures and rolls — with the season set, no new junction or duration.)
+    if (season) Object.assign(state, { mode: season.mode, wheel: { start: season.start, step: season.step, previous: season.previous ?? null }, junctions: { offers: [], accepted: [], choices: {} }, overflow: null });
     // (Counting as a spell: the DC takes spell-DC modifiers too.)
     state.dc = impulseDC(actor, state.countsAs) ?? classDC(actor);
     // (Counting as a Strike or with an attack roll: this turn's multiple attack penalty.)
@@ -270,11 +284,11 @@ function owns(actor, user) {
     return user.id === game.user?.id && Boolean(actor.isOwner);
 }
 // (What a kineticist's owner may change on the card: their own choices and rolls. The GM's questions, exclusions and set degrees are the GM's.)
-const OWNER_PATCH = new Set(["mode", "damage", "healing", "healingVariant", "areaChoice", "answers", "junctions", "counteract"]);
+const OWNER_PATCH = new Set(["mode", "modes", "damage", "healing", "healingVariant", "areaChoice", "answers", "junctions", "counteract"]);
 const OWNER_ANSWERS = new Set(["element", "actions", "blastMode", "damageType", "casterChoice"]);
 const ROLL_PATCH = new Set(["degree", "total", "natural"]);
 // (Once applied, only these go on: a spell resolved, creations staged and confirmed.)
-const AFTER_APPLY = new Set(["spell", "spellSettle", "stageCreations", "placeCreations"]);
+const AFTER_APPLY = new Set(["spell", "spellSettle", "stageCreations", "placeCreations", "nextSeason"]);
 
 function refusal(op, payload, userId, card) {
     const user = userOf(userId);
@@ -307,6 +321,7 @@ function refusal(op, payload, userId, card) {
             return (attack ? owner : owns(fromUuidSync(row.actorUuid), user)) ? null : "only its owner can roll that";
         }
         case "apply": case "reconcile": case "placeCreations": case "spellSettle": return "the GM applies";
+        case "nextSeason": return owner ? null : "only the kineticist's owner can turn the season";
         default: return owner ? null : "only the kineticist's owner can do that";
     }
 }
@@ -405,6 +420,22 @@ function stable(value) {
 }
 
 /** A patch merged into the state (objects merged key by key; arrays and values replaced). */
+/** The plan of what the card has selected: its mode (a season; the option with a save among two chosen), or the impulse's own. */
+function selectedPlan(state) {
+    return state.mode ? modePlan(state.plan, state.mode) : state.plan;
+}
+
+/** Two options chosen in the printed order (Usurp the Lunar Reins): distinct, at most the count; the one with a save is the card's mode. */
+function normalizeChoice(state) {
+    const choice = state.plan.resolution.modeChoice;
+    if (!(choice?.count > 1)) return;
+    const labels = (state.plan.resolution.modes ?? []).map(mode => mode.label);
+    // (The first ones chosen, up to the count — a third is refused, never swapped in —, then put in the printed order.)
+    const wanted = [...new Set((state.modes ?? []).filter(label => labels.includes(label)))].slice(0, choice.count);
+    state.modes = labels.filter(label => wanted.includes(label));
+    state.mode = state.modes.find(label => state.plan.resolution.modes.find(mode => mode.label === label)?.save) ?? null;
+}
+
 function mergePatch(target, patch) {
     for (const [key, value] of Object.entries(patch ?? {})) {
         if (value && typeof value === "object" && !Array.isArray(value) && target[key] && typeof target[key] === "object" && !Array.isArray(target[key])) mergePatch(target[key], value);
@@ -479,8 +510,42 @@ const OPS = {
         return { status: "created", messageId: message?.id };
     },
     async update({ patch }, userId, card) {
-        mergePatch(card.state, patch);
+        const { state } = card;
+        const before = JSON.stringify([state.mode ?? null, state.modes ?? null]);
+        mergePatch(state, patch);
+        if ("modes" in (patch ?? {})) normalizeChoice(state);
+        // (A changed selection: the rolls made for the old one no longer count.)
+        if (JSON.stringify([state.mode ?? null, state.modes ?? null]) !== before) {
+            for (const row of card.rows()) { delete row.degree; delete row.total; delete row.natural; }
+            state.damage = null;
+        }
         return { status: (await card.save()) ? "updated" : "failed" };
+    },
+    /** Pacifying Infusion with an area: the creatures designated with Safe Elements left out (the kineticist's choice). */
+    async excludeSafe(payload, userId, card) {
+        const safe = card.state.pacifying?.safe ?? [];
+        if (!safe.length) return { status: "refused", reason: "no Safe Elements creatures to exclude" };
+        let count = 0;
+        for (const row of card.rows()) if (safe.includes(row.actorUuid) && !row.excluded) { row.excluded = true; row.safeExcluded = true; count++; }
+        return { status: (await card.save()) ? "updated" : "failed", count };
+    },
+    /** Turn the Wheel of Seasons: the next season's card, once per season, up to the fourth. */
+    async nextSeason(payload, userId, card) {
+        const { state } = card;
+        const next = nextSeasonOf(state);
+        if (!next) return { status: "refused", reason: "there's no next season" };
+        if (state.nextSeasonCard) return { status: "refused", reason: "the next season's card is already up" };
+        state.nextSeasonCard = "pending";
+        if (!(await card.save())) return { status: "failed" };
+        const item = await fromUuid(state.itemUuid).catch(() => null);
+        const actor = await fromUuid(state.sourceActorUuid).catch(() => null);
+        const token = state.sourceTokenUuid ? await fromUuid(state.sourceTokenUuid).catch(() => null) : null;
+        let made = null;
+        try { made = item && actor ? await openCard({ item, actor, token, targets: [], season: next }) : null; }
+        catch (error) { console.error(`${MODULE_ID} | next season`, error); }
+        state.nextSeasonCard = made?.messageId ?? null;
+        await card.save();
+        return made?.messageId ? { status: "opened", messageId: made.messageId } : { status: "failed" };
     },
     async target({ targetId, patch }, userId, card) {
         const row = card.row(targetId);
@@ -568,6 +633,16 @@ const OPS = {
     ...blastOps
 };
 
+/** The season after this card's (four in all, from the starting one), or null. */
+function nextSeasonOf(state) {
+    if (!state.plan?.resolution?.modeChoice?.cycle || state.status !== "applied" || !state.mode) return null;
+    const labels = (state.plan.resolution.modes ?? []).map(mode => mode.label);
+    const step = state.wheel?.step ?? 1;
+    if (step >= labels.length) return null;
+    const index = labels.indexOf(state.mode);
+    return { mode: labels[(index + 1) % labels.length], start: state.wheel?.start ?? state.mode, step: step + 1, previous: state.id };
+}
+
 /** Why the spell can't be resolved now (null: it can). */
 function spellRefusal(state, message) {
     if (!state.plan?.resolution?.spell?.uuid) return "it has no spell";
@@ -622,11 +697,11 @@ async function rollSave(message, state, target, event) {
     const actor = await fromUuid(target.actorUuid);
     const source = await fromUuid(state.sourceActorUuid);
     const item = await fromUuid(state.itemUuid);
-    const check = (state.mode ? modePlan(state.plan, state.mode) : state.plan).resolution.check;
+    const check = selectedPlan(state).resolution.check;
     if (!actor || !check) throw new Error("The target or the save is unavailable.");
     const statistic = actor.saves?.[check.statistic] ?? actor.getStatistic?.(check.statistic);
     if (!statistic) throw new Error(`${actor.name} has no ${check.statistic} save.`);
-    const adjustment = saveAdjustment(state.mode ? modePlan(state.plan, state.mode) : state.plan, target, state.answers);
+    const adjustment = saveAdjustment(selectedPlan(state), target, state.answers);
     const modifiers = adjustment ? [new game.pf2e.Modifier({ slug: "impulse-adjustment", label: state.itemName, modifier: adjustment, type: "circumstance" })] : [];
     const roll = await statistic.roll({
         dc: { value: state.dc, label: `${state.itemName} DC` },
@@ -738,7 +813,7 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     const { message, state, ledger } = card;
     if (!["open", "partial", "applying"].includes(state.status)) return { status: "locked" };
     if (state.disrupted) return { status: "disrupted" };
-    const plan = state.mode ? modePlan(state.plan, state.mode) : state.plan;
+    const plan = selectedPlan(state);
     const r = plan.resolution;
     const sourceActor = await fromUuid(state.sourceActorUuid);
     const sourceToken = state.sourceTokenUuid ? await fromUuid(state.sourceTokenUuid).catch(() => null) : null;
@@ -773,6 +848,10 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     const included = card.rows().filter(row => !row.excluded);
     const { map: targets, problems } = await documentsFor(included, sceneId);
     const missing = [...problems];
+    // (A choice the impulse asks for: the starting season; two different options.)
+    const modeChoice = state.plan.resolution.modeChoice;
+    if (modeChoice?.cycle && !state.mode) missing.push({ rowId: null, text: "choose the starting season" });
+    if (modeChoice?.count > 1 && (state.modes ?? []).length !== modeChoice.count) missing.push({ rowId: null, text: `choose ${modeChoice.count} different options (they take place in the printed order)` });
     // (One creature once, and the printed limit.)
     const seen = new Set();
     for (const row of included) {
@@ -787,7 +866,7 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     if (attack) changes = resolveAttack(plan, { targets: included.filter(t => t.degree), answers: state.answers }).changes;
     else if (r.check) changes = resolveSave(plan, { targets: included, answers: state.answers, damageTaken: state.damageTaken ?? null }).changes;
     // (Turn the Wheel of Seasons' spring: temporary HP to each targeted ally.)
-    if (r.modeTempHp) for (const row of included) changes.push({ op: "tempHp", target: row.id, amount: r.modeTempHp.amount });
+    if (r.modeTempHp) for (const row of included.filter(row => row.ally)) changes.push({ op: "tempHp", target: row.id, amount: r.modeTempHp.amount });
     // (Calcifying Sand: resistance to the triggering attack's physical damage.)
     if (r.reaction?.kind === "resistance") changes.push({ op: "effect", target: "source", effect: { generated: "reaction-resistance", name: `${plan.source.name}: resistance`, rules: [{ key: "Resistance", type: r.reaction.types.includes("physical") ? ["physical"] : r.reaction.types, value: r.reaction.value }], duration: { kind: "source-turn", edge: "end", current: true } } });
     if (r.healing) {
@@ -808,6 +887,15 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     }
     if (r.tempHp && !r.modes) changes.push({ op: "tempHp", target: "source", amount: r.tempHp.amount });
     const notes = [];
+    // (The options chosen, in the printed order: each one's own line.)
+    if (modeChoice?.count > 1) for (const label of state.modes ?? []) { const mode = state.plan.resolution.modes.find(entry => entry.label === label); if (mode?.text) notes.push(`${label}: ${mode.text}`); }
+    if (r.modeTempHp) {
+        const others = included.filter(row => !row.ally).map(row => row.name);
+        if (others.length) notes.push(`${r.modeLabel}: only allies gain the temporary Hit Points (not ${others.join(", ")}).`);
+        notes.push(`${r.modeLabel}: any dying ally rolls a recovery check, and can't get worse than a success.`);
+    }
+    if (state.pacifying) notes.push("Pacifying Infusion: nonlethal — a creature it reduces to 0 Hit Points is knocked out instead of dying.");
+    if (modeChoice?.cycle && state.mode) notes.push(`${state.mode} (season ${state.wheel?.step ?? 1} of ${(state.plan.resolution.modes ?? []).length}).`);
     // Junctions the kineticist accepted.
     // (One per round: a composite impulse's offers are alternatives — one is chosen.)
     const accepted = (state.junctions.accepted ?? []).map(element => state.junctions.offers.find(entry => entry.element === element && !entry.native)).filter(Boolean);
@@ -829,7 +917,7 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     }
     state.missing = [];
     const context = { sourceActor, sourceToken, item, plan, instanceId: state.id, damageJSON: state.damage?.json ?? null, healingTotal: state.healing?.total ?? null, dc: state.dc, targets, regionUuid: state.regionUuid ?? null,
-        areaCenter: plan.targeting.area && ["burst", "cylinder"].includes(plan.targeting.area.type) && state.areaCenter?.x != null ? state.areaCenter : null, answers: state.answers, countsAs: state.countsAs };
+        areaCenter: plan.targeting.area && ["burst", "cylinder"].includes(plan.targeting.area.type) && state.areaCenter?.x != null ? state.areaCenter : null, answers: state.answers, countsAs: state.countsAs, nonlethal: Boolean(state.pacifying) };
     // The steps, each with its record key: the changes, then what acts on the scene or the kineticist.
     const steps = keyChanges(changes).map(({ key, change }) => ({ key, change, run: async () => [await applyChange(change, context)] }));
     // (The round's junction reserved when the card settles, then gained — or, already gained by another card this round, not.)
@@ -850,7 +938,8 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     // (Creations keep their own record of each one made: a retry makes only the rest.)
     if (r.creations?.length && state.stagedCreations?.length && !state.creationsPlaced) steps.push({ key: "creations", retrySafe: true, run: async () => { const made = await commitCreations(state); state.creationsPlaced = true; return [`Placed: ${made.join(", ")}`]; } });
     const lifecycle = impulseLifecycle(plan);
-    if (lifecycle.tracked) steps.push({ key: "tracker", run: () => startTracker(sourceActor, plan, context, state) });
+    // (Later seasons ride the first card's duration.)
+    if (lifecycle.tracked && !(state.wheel?.step > 1)) steps.push({ key: "tracker", run: () => startTracker(sourceActor, plan, context, state) });
     // Overflow: the kinetic aura deactivates.
     if (state.overflow?.pending) steps.push({ key: "overflow", run: async () => { await endKineticAura(sourceActor, `${plan.source.name} (overflow)`); return ["Overflow: the kinetic aura deactivates."]; } });
     // (The multiple attack penalty: each impulse attack roll, and a 1-action impulse counting as a Strike, adds to this turn's count.)
@@ -995,7 +1084,8 @@ function canRollFor(actorUuid) {
 }
 
 function cardHTML(message, state) {
-    const plan = state.plan;
+    // (The selected plan: a season's save and damage show their controls.)
+    const plan = selectedPlan(state);
     const r = plan.resolution;
     const owner = canRollFor(state.sourceActorUuid);
     const locked = state.status !== "open";
@@ -1014,10 +1104,10 @@ function cardHTML(message, state) {
     if (state.rage) parts.push(`<p class="pf2e-kin-rage">Elemental Instinct: this impulse gains the rage trait while you rage (and so does Sustaining it).</p>`);
     if (plan.targeting.area) parts.push(`<p>Area: ${areaText(plan, state)}</p>`);
     if (plan.targeting.areaChoices?.length > 1 && !locked && owner) parts.push(`<p>${plan.targeting.areaChoices.map((area, index) => `<button type="button" data-kin="area-choice" data-index="${index}" ${state.areaChoice === index ? "class=\"active\"" : ""}>${escapeHTML(area.label ?? `${area.value}-foot ${area.type}`)}</button>`).join("")}</p>`);
-    if (r.modes?.length) parts.push(modesHTML(state, locked || !owner));
+    if (r.modes?.length) parts.push(modesHTML(state, locked || !owner || Boolean(state.wheel?.step > 1)));
     if (r.casterChoice) parts.push(`<p>${escapeHTML(r.casterChoice.label)}: ${r.casterChoice.options.map(option => `<button type="button" data-kin="caster-choice" data-value="${escapeHTML(option)}" ${state.answers.casterChoice === option ? "class=\"active\"" : ""} ${locked || !owner ? "disabled" : ""}>${escapeHTML(option)}</button>`).join("")}</p>`);
     if (r.stanceChoice) parts.push(`<p>${escapeHTML(r.stanceChoice.label)}: ${r.stanceChoice.options.map(option => `<button type="button" data-kin="caster-choice" data-value="${escapeHTML(option)}" ${state.answers.casterChoice === option ? "class=\"active\"" : ""} ${locked || !owner ? "disabled" : ""}>${escapeHTML(option)}</button>`).join("")}</p>`);
-    if (plan.movement) parts.push(`<p class="pf2e-kin-move"><strong>Movement (the owner moves the token):</strong> ${plan.movement.steps.map(escapeHTML).join(" ")}</p>`);
+    if (plan.movement) parts.push(`<p class="pf2e-kin-move"><strong>Movement (the owner moves the token):</strong> ${escapeHTML(movementText(plan.movement))}</p>`);
     if (r.kind === "blast" || r.blast) parts.push(renderBlast(message, state, { owner, locked: locked || !owner }));
     if (r.check || r.attack) parts.push(targetsHTML(state, { owner, locked }));
     else if (plan.targeting.who === "targets" || r.healing || r.effects?.some(effect => effect.recipient === "targets")) parts.push(targetsHTML(state, { owner, locked, noRolls: true }));
@@ -1034,6 +1124,10 @@ function cardHTML(message, state) {
     if (r.summon) parts.push(`<p>Summon: a common elemental of level ${r.summon.maxLevel} or lower${r.summon.replacesFamiliar ? ", in your familiar's space (the familiar disappears)" : ""}. ${owner && !locked && !state.summoned ? `<button type="button" data-kin="summon">Choose and summon</button>` : state.summoned ? `✓ ${escapeHTML(state.summoned)}` : ""}</p>`);
     if (r.armor) parts.push(`<p>Armor: AC +${r.armor.acBonus}, Dex cap +${r.armor.dexCap}, check penalty ${r.armor.checkPenalty}, Speed penalty ${r.armor.speedPenalty} ft, Str ${r.armor.strength}, ${escapeHTML(r.armor.group ?? "")}${r.armor.shield ? `; ${escapeHTML(r.armor.shield.base)} in a free hand` : ""}.</p>`);
     if (state.junctions.offers?.length) parts.push(junctionsHTML(state, { owner, locked }));
+    if (state.pacifying) {
+        const safeRows = state.targets.filter(row => state.pacifying.safe?.includes(row.actorUuid) && !row.excluded);
+        parts.push(`<p class="pf2e-kin-counts">Pacifying Infusion: this impulse is nonlethal.${safeRows.length ? ` Safe Elements: ${escapeHTML(safeRows.map(row => row.name).join(", "))} can be left out. ${owner && !locked ? `<button type="button" data-kin="exclude-safe">Leave them out</button>` : ""}` : ""}</p>`);
+    }
     if (state.overflow?.pending) parts.push(`<p class="pf2e-kin-overflow">Overflow: the kinetic aura deactivates when this is applied.</p>`);
     const lifecycle = impulseLifecycle(plan);
     if (lifecycle.tracked) parts.push(`<p class="pf2e-kin-life">${escapeHTML(lifecycleText(plan))}</p>`);
@@ -1059,13 +1153,26 @@ function areaText(plan, state) {
     return `${area.label ?? `${area.value}-foot ${area.type}${area.width ? ` (${area.width} feet wide)` : ""}${area.cylinder ? " cylinder" : ""}`}${area.within != null ? ` within ${area.within} feet` : ""}${area.height ? `, ${area.height} feet high` : ""}`;
 }
 
+/** A movement: its printed steps, or the immediate move it grants (Swim Through Earth: a burrow Speed and one Burrow now). */
+function movementText(movement) {
+    if (movement.steps?.length) return movement.steps.join(" ");
+    const verb = { burrow: "Burrow", fly: "Fly", swim: "Swim", climb: "Climb", stride: "Stride", step: "Step" }[movement.kind] ?? "Move";
+    return `${movement.kind && movement.kind !== "stride" && movement.kind !== "step" ? `You gain a ${movement.kind} Speed equal to your land Speed. ` : ""}${movement.now ? `${verb} once now.` : `${verb} as the impulse allows.`}`;
+}
+
 function modesHTML(state, locked) {
     const modes = state.plan.resolution.modes;
-    return `<div class="pf2e-kin-modes">${modes.map(mode => `<button type="button" data-kin="mode" data-label="${escapeHTML(mode.label)}" ${state.mode === mode.label ? "class=\"active\"" : ""} ${locked ? "disabled" : ""} title="${escapeHTML(mode.text ?? "")}">${escapeHTML(mode.label)}</button>`).join("")}</div>`;
+    const choice = state.plan.resolution.modeChoice;
+    // (Two different options, in the printed order: each button toggles one.)
+    if (choice?.count > 1) return `<div class="pf2e-kin-modes"><span>${escapeHTML(choice.label)} (choose ${choice.count}, in this order):</span> ${modes.map(mode => `<button type="button" data-kin="mode-toggle" data-label="${escapeHTML(mode.label)}" ${(state.modes ?? []).includes(mode.label) ? "class=\"active\"" : ""} ${locked ? "disabled" : ""} title="${escapeHTML(mode.text ?? "")}">${escapeHTML(mode.label)}</button>`).join("")}</div>`;
+    const next = nextSeasonOf(state);
+    const season = choice?.cycle ? `<span>${state.wheel?.step > 1 ? `Season ${state.wheel.step} of ${modes.length}` : escapeHTML(choice.label)}:</span> ` : "";
+    const advance = next && canRollFor(state.sourceActorUuid) && !state.nextSeasonCard ? ` <button type="button" data-kin="next-season">Next season: ${escapeHTML(next.mode)} (${next.step} of ${modes.length})</button>` : "";
+    return `<div class="pf2e-kin-modes">${season}${modes.map(mode => `<button type="button" data-kin="mode" data-label="${escapeHTML(mode.label)}" ${state.mode === mode.label ? "class=\"active\"" : ""} ${locked ? "disabled" : ""} title="${escapeHTML(mode.text ?? "")}">${escapeHTML(mode.label)}</button>`).join("")}${advance}</div>`;
 }
 
 function targetsHTML(state, { owner, locked, noRolls = false }) {
-    const plan = state.plan;
+    const plan = selectedPlan(state);
     const attack = Boolean(plan.resolution.attack || (plan.resolution.blast && !plan.resolution.blast.native));
     // (Lightning Rod and Liberating Dive read PF2e's own blast: no attack button here.)
     const rollable = Boolean(plan.resolution.attack || plan.resolution.blast?.elements || plan.resolution.check);
@@ -1146,6 +1253,9 @@ function bindCard(message, element, state) {
     handle('[data-kin="set-degree"]', node => { const target = state.targets[Number(node.dataset.index)]; return requestOp("target", { messageId: message.id, targetId: target.id, patch: { degree: node.value || null } }); });
     handle('[data-kin="answer"]', node => requestOp("update", { messageId: message.id, patch: { answers: { [node.dataset.id]: node.checked } } }));
     handle('[data-kin="mode"]', node => requestOp("update", { messageId: message.id, patch: { mode: node.dataset.label, damage: null } }));
+    handle('[data-kin="mode-toggle"]', node => { const chosen = state.modes ?? []; const label = node.dataset.label; requestOp("update", { messageId: message.id, patch: { modes: chosen.includes(label) ? chosen.filter(entry => entry !== label) : [...chosen, label] } }); });
+    handle('[data-kin="next-season"]', () => requestOp("nextSeason", { messageId: message.id }));
+    handle('[data-kin="exclude-safe"]', () => requestOp("excludeSafe", { messageId: message.id }));
     handle('[data-kin="area-choice"]', node => requestOp("update", { messageId: message.id, patch: { areaChoice: Number(node.dataset.index) } }));
     handle('[data-kin="caster-choice"]', node => requestOp("update", { messageId: message.id, patch: { answers: { casterChoice: node.dataset.value } } }));
     // (One junction per round: choosing one replaces another.)

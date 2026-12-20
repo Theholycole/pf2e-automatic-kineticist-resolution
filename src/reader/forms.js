@@ -658,6 +658,8 @@ export const OPTION_FORMS = [
     }],
     // (Base Kinesis, Usurp the Lunar Reins, Turn the Wheel of Seasons: option entries the owner chooses; read as notes unless they hold a save.)
     [/^(Generate|Move|Suppress|Proliferate|Regulate|Sculpt|Flood|Control|Modulate) (.+)$/, (m, context) => {
+        // (An option's name again — "Flood and control are permanent…" — is a sentence about the options, not a new one.)
+        if (context.modes?.some(mode => mode.label === m[1])) return false;
         context.modes.push({ label: m[1], text: m[2] });
         context.plan.resolution.modes = context.modes;
         return true;
@@ -839,7 +841,7 @@ function readFreeOutcome(degree, body, outcome, context) {
     // (Extract Element's success: the target's matter in the kineticist's aura — an Effect the impulses read.)
     if (/^The creature takes half damage, and you add some of its elemental matter to your kinetic aura$/.test(body)) {
         outcome.damage.multiplier = 0.5;
-        outcome.effects.push({ generated: "extracted", name: "Elemental Matter Extracted", duration: { kind: "time", rounds: 50 }, endsWithSourceAura: true, againstSource: { traits: ["impulse"] },
+        outcome.effects.push({ generated: "extracted", name: "Elemental Matter Extracted", flags: { extracted: true }, duration: { kind: "time", rounds: 50 }, endsWithSourceAura: true, againstSource: { traits: ["impulse"] },
             rules: [{ key: "FlatModifier", selector: ["saving-throw", "ac"], type: "circumstance", value: -1, predicate: ["origin:item:trait:impulse", "origin:signature:{item|origin.signature}"] }],
             bypassIwr: { immunityToElementTraits: true, resistance: "ignore", immunityBecomesResistance: "level" },
             text: "The kineticist's impulses bypass its immunity to their elemental traits; it takes a -1 circumstance penalty to saves and AC against them. A resistance that would apply to the impulse's damage is ignored; an immunity to that damage type becomes resistance equal to its level. Lasts 5 minutes or until the kineticist's aura ends." });

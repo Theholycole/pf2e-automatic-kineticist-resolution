@@ -142,9 +142,57 @@ export async function applyDamageChange(actor, change, context) {
         if (!roll) throw new Error("Roll the damage first.");
         damage = change.multiplier === 1 ? roll : typeof roll.alter === "function" ? roll.alter(change.multiplier, 0) : Math.floor(roll.total * change.multiplier);
     }
-    const rollOptions = new Set([...(context.plan?.resolution?.check ? ["area-damage"].filter(() => !!context.plan.targeting?.area) : []), ...(context.plan?.traits ?? []).map(trait => `item:trait:${trait}`), "item:trait:impulse",
+    // (Pacifying Infusion: the impulse gains the nonlethal trait — PF2e's own immunities to nonlethal attacks read it.)
+    const traits = [...(context.plan?.traits ?? []), ...(context.nonlethal ? ["nonlethal"] : [])];
+    const rollOptions = new Set([...(context.plan?.resolution?.check ? ["area-damage"].filter(() => !!context.plan.targeting?.area) : []), ...traits.map(trait => `item:trait:${trait}`), "item:trait:impulse",
         ...(context.countsAs === "spell" ? ["item:type:spell", "spell", "magical"] : context.countsAs === "strike" ? ["action:strike", "strike"] : [])]);
+    // (Extract Element's matter from this creature in this kineticist's aura, still there: its resistances ignored, an immunity a resistance.)
+    const extracted = extractedBy(actor, context.sourceActor);
+    const adjusted = extracted ? extractedDamage(actor, damage) : null;
+    if (adjusted) {
+        if (adjusted.notes.length) await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor: context.sourceActor }), whisper: ChatMessage.getWhisperRecipients("GM").map(user => user.id),
+            content: `<p><strong>Extract Element</strong> — ${escapeHTML(actor.name)}: ${adjusted.notes.map(escapeHTML).join("; ")}. ${adjusted.total} damage.</p>` }).catch(() => null);
+        const DamageRoll = DamageRollClass();
+        const flat = await new DamageRoll(`${adjusted.total}[untyped]`).evaluate();
+        return actor.applyDamage({ damage: flat, token: token?.object ?? token ?? undefined, item: context.item ?? undefined, rollOptions, skipIWR: true });
+    }
     return actor.applyDamage({ damage, token: token?.object ?? token ?? undefined, item: context.item ?? undefined, rollOptions, skipIWR: Boolean(change.skipIwr) });
+}
+
+/** The creature's live "Elemental Matter Extracted" Effect from this kineticist (null: none, or another kineticist's). */
+export function extractedBy(actor, source) {
+    if (!actor || !source?.uuid) return null;
+    return (actor.itemTypes?.effect ?? []).find(effect => {
+        const flags = effect.flags?.[MODULE_ID] ?? {};
+        return flags.sourceActor === source.uuid && (flags.extracted || flags.generated === "extracted" || effect.name === "Elemental Matter Extracted");
+    }) ?? null;
+}
+
+/**
+ * The damage after Extract Element, per instance: a resistance that applies is ignored, an immunity to the type becomes resistance equal to the
+ * creature's level, weaknesses apply as usual. Null — PF2e's own handling — when the roll has no typed instances or has persistent ones.
+ */
+export function extractedDamage(actor, roll) {
+    const instances = roll?.instances;
+    if (!Array.isArray(instances) || !instances.length || instances.some(instance => instance.persistent)) return null;
+    const list = key => [...(actor.attributes?.[key] ?? actor.system?.attributes?.[key] ?? [])];
+    const physical = ["bludgeoning", "piercing", "slashing"];
+    const matches = (entry, type) => entry.type === type || entry.type === "all-damage" || (entry.type === "physical" && physical.includes(type));
+    const level = Number(actor.level ?? actor.system?.details?.level?.value ?? 0);
+    const notes = [];
+    let total = 0;
+    for (const instance of instances) {
+        const type = instance.type ?? "untyped";
+        let amount = Number(instance.total ?? 0);
+        const immune = list("immunities").find(entry => matches(entry, type));
+        const resisted = list("resistances").filter(entry => matches(entry, type));
+        if (immune) { const after = Math.max(0, amount - level); notes.push(`immunity to ${type} becomes resistance ${level} (${amount} → ${after})`); amount = after; }
+        else if (resisted.length) notes.push(`resistance ${resisted.map(entry => `${entry.type} ${entry.value}`).join(", ")} ignored`);
+        const weakness = list("weaknesses").filter(entry => matches(entry, type)).reduce((best, entry) => Math.max(best, Number(entry.value ?? 0)), 0);
+        if (weakness && amount > 0) { amount += weakness; notes.push(`weakness to ${type} ${weakness} applies`); }
+        total += amount;
+    }
+    return { total, notes };
 }
 
 export async function applyHealing(actor, amount, context) {

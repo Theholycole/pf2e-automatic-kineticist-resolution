@@ -65,7 +65,7 @@ export function resolveSave(plan, context) {
         const metal = answers[`metal:${target.id}`] ?? looksMetal(target);
         // Damage: the shared roll × the degree's multiplier; persistent riders as their own instances.
         const multiplier = outcome.damage?.multiplier ?? 0;
-        if (multiplier && (mode?.sharedDamage ?? r.sharedDamage)) list.push({ op: "damage", target: target.id, multiplier, roll: "shared", skipIwr: Boolean(target.extracted) });
+        if (multiplier && (mode?.sharedDamage ?? r.sharedDamage)) list.push({ op: "damage", target: target.id, multiplier, roll: "shared" });
         const persistent = [...(outcome.persistent ?? []), ...(degree === "criticalFailure" ? mode?.criticalFailure?.persistent ?? [] : [])].filter(component => !component.onlyIf || (component.onlyIf === "metal" && metal));
         if (persistent.length) list.push({ op: "damage", target: target.id, multiplier: 1, components: persistent, roll: "rider" });
         // Conditions, Effects, forced movement, notes.
