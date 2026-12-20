@@ -157,30 +157,40 @@ export async function applyTempHp(actor, amount) {
 }
 
 /**
- * Apply a list of Change ops. context: { sourceActor, sourceToken, item, plan, instanceId, damageJSON, healingTotal, dc, regionUuid, targets: Map(id → { actor, token }) }.
- * Returns a log of what was done (for the card).
+ * Apply one Change op; throws when it can't be done (its creature gone included). Returns its log line. context: { sourceActor, sourceToken, item,
+ * plan, instanceId, damageJSON, healingTotal, dc, regionUuid, targets: Map(id → { actor, token }) }.
  */
+export async function applyChange(change, context) {
+    const entry = change.target === "source" ? { actor: context.sourceActor, token: context.sourceToken } : context.targets?.get?.(change.target) ?? null;
+    const actor = entry?.actor ?? null;
+    const needsActor = ["damage", "heal", "tempHp", "condition", "effect", "ownership", "followUp"].includes(change.op);
+    if (needsActor && !actor) throw new Error("its creature is gone");
+    switch (change.op) {
+        case "damage": await applyDamageChange(actor, { ...change, tokenId: entry.token?.id }, context); return `${actor.name}: damage ×${change.multiplier ?? 1}${change.components ? ` (${componentsFormula(change.components)})` : ""}`;
+        case "heal": { const amount = change.amount ?? context.healingTotal; await applyHealing(actor, amount, context); return `${actor.name}: regains ${amount} HP`; }
+        case "tempHp": await applyTempHp(actor, change.amount); return `${actor.name}: ${change.amount} temporary HP`;
+        case "condition": await applyCondition(actor, change, context); return `${actor.name}: ${change.slug}${change.value != null ? ` ${change.value}` : ""}`;
+        case "effect": await createEffect(actor, change.effect, context); return `${actor.name}: ${change.effect.name ?? "Effect"}`;
+        case "move": { if (!entry?.token) throw new Error("its token is gone"); const result = await applyMove(entry.token, change, context); return `${actor?.name}: ${result}`; }
+        case "ownership": await grantControl(actor, context); return `${actor.name}: controlled by ${context.sourceActor?.name}`;
+        case "followUp": await createEffect(actor, { name: `${context.plan?.source?.name}: pending`, duration: null, rules: [], text: change.plan?.question ?? "A follow-up at its turn.", flags: { kind: "followUp", followUp: { when: change.when, ...change.plan, dc: context.dc } } }, context); return `${actor.name}: follow-up at ${change.when}`;
+        case "note": return `${actor?.name ? `${actor.name}: ` : ""}${change.text}`;
+        default: return `(${change.op} left to the GM)`;
+    }
+}
+
+/** Apply a list of Change ops, each on its own (a failure logged, the rest still applied). Returns a log of what was done. */
 export async function applyChanges(changes, context) {
     const log = [];
     for (const change of changes) {
-        const entry = change.target === "source" ? { actor: context.sourceActor, token: context.sourceToken } : context.targets?.get?.(change.target) ?? null;
-        const actor = entry?.actor ?? null;
+        const entry = change.target === "source" ? { actor: context.sourceActor } : context.targets?.get?.(change.target) ?? null;
         try {
-            switch (change.op) {
-                case "damage": if (actor) { await applyDamageChange(actor, { ...change, tokenId: entry.token?.id }, context); log.push(`${actor.name}: damage ×${change.multiplier ?? 1}${change.components ? ` (${componentsFormula(change.components)})` : ""}`); } break;
-                case "heal": if (actor) { const amount = change.amount ?? context.healingTotal; await applyHealing(actor, amount, context); log.push(`${actor.name}: regains ${amount} HP`); } break;
-                case "tempHp": if (actor) { await applyTempHp(actor, change.amount); log.push(`${actor.name}: ${change.amount} temporary HP`); } break;
-                case "condition": if (actor) { await applyCondition(actor, change, context); log.push(`${actor.name}: ${change.slug}${change.value != null ? ` ${change.value}` : ""}`); } break;
-                case "effect": if (actor) { await createEffect(actor, change.effect, context); log.push(`${actor.name}: ${change.effect.name ?? "Effect"}`); } break;
-                case "move": if (entry?.token) { const result = await applyMove(entry.token, change, context); log.push(`${actor?.name}: ${result}`); } break;
-                case "ownership": if (actor) { await grantControl(actor, context); log.push(`${actor.name}: controlled by ${context.sourceActor?.name}`); } break;
-                case "followUp": if (actor) { await createEffect(actor, { name: `${context.plan?.source?.name}: pending`, duration: null, rules: [], text: change.plan?.question ?? "A follow-up at its turn.", flags: { kind: "followUp", followUp: { when: change.when, ...change.plan, dc: context.dc } } }, context); log.push(`${actor.name}: follow-up at ${change.when}`); } break;
-                case "note": log.push(`${actor?.name ? `${actor.name}: ` : ""}${change.text}`); break;
-                default: log.push(`(${change.op} left to the GM)`);
-            }
+            // (Old behaviour kept for the aura and lingering-area cards: a change whose creature is gone is skipped.)
+            if (!entry?.actor && change.op !== "note") continue;
+            log.push(await applyChange(change, context));
         } catch (error) {
             console.error(`${MODULE_ID} | ${change.op} failed`, error);
-            log.push(`${actor?.name ?? "?"}: ${change.op} failed — ${error.message}`);
+            log.push(`${entry?.actor?.name ?? "?"}: ${change.op} failed — ${error.message}`);
         }
     }
     return log;

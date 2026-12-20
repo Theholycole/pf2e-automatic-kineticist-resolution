@@ -6,11 +6,11 @@ import { readImpulse } from "../src/reader/impulse-reader.js";
 import { resolveSave, resolveAttack, resolveHealing, targetDecisions, saveAdjustment, impulseLifecycle, modePlan, counteracts, DEGREES } from "../src/core/resolve.js";
 import { impulseJunctionsFor, overflowEndsAura, roundKey } from "../src/core/kineticist.js";
 import { impulseCountsAs, countsAsDomains, nextAttackNumber } from "../src/core/impulse-as.js";
-import { applyChanges, createEffect, storedRoll } from "./apply.js";
+import { applyChange, createEffect, storedRoll } from "./apply.js";
 import { startTracker } from "./tracker.js";
 import { endKineticAura, applyStance, kineticAuraOf } from "./aura.js";
 import { rollImpulseDamage } from "./rolls.js";
-import { placeCreations } from "./creations.js";
+import { placeCreations, commitCreations } from "./creations.js";
 import { resolveSpellEquivalent } from "./spells.js";
 import { applyArmor } from "./armor.js";
 import { blastFamily, renderBlast, blastOps, matterAttack } from "./blast.js";
@@ -56,7 +56,7 @@ function targetEntry(token) {
     const actor = document.actor;
     return { id: randomID(), tokenUuid: document.uuid, actorUuid: actor?.uuid ?? null, name: document.name ?? actor?.name ?? "?", img: document.texture?.src ?? actor?.img ?? "",
         degree: null, total: null, natural: null, excluded: false, applied: false, traits: [...(actor?.traits ?? actor?.system?.traits?.value ?? [])], level: Number(actor?.level ?? 0),
-        wearsMetalArmor: Boolean(actor?.wornArmor?.material?.type && ["iron", "steel", "cold-iron", "silver", "mithral", "adamantine", "orichalcum", "dawnsilver", "duskwood"].includes(actor.wornArmor.material.type))
+        secret: Boolean(document.hidden), wearsMetalArmor: Boolean(actor?.wornArmor?.material?.type && ["iron", "steel", "cold-iron", "silver", "mithral", "adamantine", "orichalcum", "dawnsilver", "duskwood"].includes(actor.wornArmor.material.type))
             || Boolean(actor?.wornArmor && ["plate", "chain"].includes(actor.wornArmor.group)), ally: false };
 }
 
@@ -75,6 +75,7 @@ export async function openCard({ item, actor, token = null, message = null, targ
         itemName: item.name,
         sourceActorUuid: actor.uuid,
         sourceTokenUuid: token?.uuid ?? tokenOf(actor)?.uuid ?? null,
+        sceneId: (token?.document ?? token)?.parent?.id ?? tokenOf(actor)?.parent?.id ?? canvas.scene?.id ?? null,
         impulseMessageId: message?.id ?? null,
         level: plan.level,
         countsAs: impulseCountsAs(plan.activation.time, countsAsEnabled()),
@@ -205,13 +206,188 @@ export async function requestOp(op, payload) {
 
 export async function onSocket(data) {
     if (data?.type !== "card-op" || !isActiveGM()) return;
-    try { await runOp(data.op, data.payload, data.userId); }
+    try { return await runOp(data.op, data.payload, data.userId); }
     catch (error) { console.error(`${MODULE_ID} | ${data.op} failed`, error); }
 }
 
+// (Every edit of one card runs after the one before it, on fresh state: two Apply presses, two saves at once. Shared by duplicate copies of
+// the script. Suite review 12-20.)
+const CARD_QUEUES = Symbol.for(`${MODULE_ID}.cardQueues`);
+function inCardTurn(key, fn) {
+    const queues = (globalThis[CARD_QUEUES] ??= new Map());
+    const run = (queues.get(key) ?? Promise.resolve()).then(fn, fn);
+    const tail = run.catch(() => null);
+    queues.set(key, tail);
+    tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
+    return run;
+}
+
+// ---------------------------------------------------------------- who may do what (checked on the GM's side)
+
+const userOf = userId => (userId === game.user?.id ? game.user : game.users?.get?.(userId) ?? null);
+function owns(actor, user) {
+    if (!actor || !user) return false;
+    if (user.isGM) return true;
+    if (typeof actor.testUserPermission === "function") return actor.testUserPermission(user, "OWNER");
+    return user.id === game.user?.id && Boolean(actor.isOwner);
+}
+// (What a kineticist's owner may change on the card: their own choices and rolls. The GM's questions, exclusions and set degrees are the GM's.)
+const OWNER_PATCH = new Set(["mode", "damage", "healing", "healingVariant", "areaChoice", "answers", "junctions", "counteract"]);
+const OWNER_ANSWERS = new Set(["element", "actions", "blastMode", "damageType", "casterChoice"]);
+const ROLL_PATCH = new Set(["degree", "total", "natural"]);
+// (Once applied, only these go on: a spell resolved, creations staged and confirmed.)
+const AFTER_APPLY = new Set(["spell", "stageCreations", "placeCreations"]);
+
+function refusal(op, payload, userId, card) {
+    const user = userOf(userId);
+    if (!user) return "an unknown user asked";
+    if (op === "create") return owns(fromUuidSync(payload?.state?.sourceActorUuid), user) ? null : "only the kineticist's owner can use its impulses";
+    if (!card) return "the card is gone";
+    const { state } = card;
+    const status = state.status;
+    if (status === "cancelled") return "the card was cancelled";
+    if (status === "applied" && !AFTER_APPLY.has(op)) return "the card is already applied";
+    if (["applying", "partial"].includes(status) && !["apply", "target", "reconcile"].includes(op)) return "the card is being applied";
+    if (op === "placeCreations" && status !== "applied") return "creations are placed when the card is applied";
+    const caster = fromUuidSync(state.sourceActorUuid);
+    if (user.isGM) return null;
+    const owner = owns(caster, user);
+    switch (op) {
+        case "update": {
+            if (!owner) return "only the kineticist's owner can change the card";
+            const keys = Object.keys(payload.patch ?? {});
+            if (keys.some(key => !OWNER_PATCH.has(key))) return "that is the GM's to change";
+            if (Object.keys(payload.patch.answers ?? {}).some(key => !OWNER_ANSWERS.has(key))) return "that question is the GM's";
+            return null;
+        }
+        case "target": {
+            const row = card.row(payload.targetId);
+            if (!row) return "that row is gone";
+            if (Object.keys(payload.patch ?? {}).some(key => !ROLL_PATCH.has(key))) return "that is the GM's to change";
+            if (row.degree) return "it's already rolled";
+            const attack = Boolean(state.plan.resolution.attack || (state.plan.resolution.blast && !state.plan.resolution.blast.native));
+            return (attack ? owner : owns(fromUuidSync(row.actorUuid), user)) ? null : "only its owner can roll that";
+        }
+        case "apply": case "reconcile": case "placeCreations": return "the GM applies";
+        default: return owner ? null : "only the kineticist's owner can do that";
+    }
+}
+
+async function runOp(op, payload, userId) {
+    const handler = OPS[op];
+    if (!handler) throw new Error(`Unknown card operation: ${op}`);
+    const run = async () => {
+        const card = op === "create" ? null : loadCard(payload?.messageId);
+        const why = refusal(op, payload, userId, card);
+        if (why) {
+            tellUser(userId, `${card?.state?.itemName ?? "Impulse"}: ${why}.`);
+            return { status: "refused", reason: why };
+        }
+        return handler(payload, userId, card);
+    };
+    return payload?.messageId ? inCardTurn(payload.messageId, run) : run();
+}
+
+function tellUser(userId, text) {
+    if (userId === game.user?.id) ui.notifications?.warn?.(text);
+    else game.socket?.emit?.(SOCKET, { type: "notice", userId, text });
+}
+
+// ---------------------------------------------------------------- one card, read fresh: its public state and the GM's ledger
+
+// (Hidden creatures' rows and what was applied to them live in a GM-whispered ledger message, never in the public card. Suite review 12-20.)
+function ledgerOf(state) {
+    const message = state?.ledgerId ? game.messages.get(state.ledgerId) : null;
+    return message?.flags?.[MODULE_ID]?.ledger ? clone(message.flags[MODULE_ID].ledger) : { cardId: state?.id ?? null, targets: [], log: [] };
+}
+
+function loadCard(messageId) {
+    const message = game.messages.get(messageId);
+    const state = stateOf(message);
+    if (!state) return null;
+    const ledger = ledgerOf(state);
+    return {
+        message, state, ledger,
+        rows: () => [...state.targets, ...ledger.targets],
+        row: id => state.targets.find(entry => entry.id === id) ?? ledger.targets.find(entry => entry.id === id) ?? null,
+        save: () => saveCard(message, state, ledger)
+    };
+}
+
+const gmIds = () => (ChatMessage.getWhisperRecipients?.("GM") ?? []).map(user => user.id);
+const isHiddenToken = uuid => Boolean(uuid && fromUuidSync(uuid)?.hidden);
+
+/** Write a card: newly hidden rows moved to the ledger first, the ledger before the card, each write checked. False when one didn't land. */
+async function saveCard(message, state, ledger) {
+    for (const row of [...state.targets]) {
+        if (!row.secret && !isHiddenToken(row.tokenUuid)) continue;
+        row.secret = true;
+        state.targets.splice(state.targets.indexOf(row), 1);
+        ledger.targets.push(row);
+    }
+    if (ledger.targets.length || ledger.log.length) {
+        const existing = state.ledgerId ? game.messages.get(state.ledgerId) : null;
+        if (existing) await existing.update({ [`flags.${MODULE_ID}.ledger`]: ledger }).catch(error => console.warn(`${MODULE_ID} | ledger`, error));
+        else {
+            const made = await ChatMessage.create({ speaker: message?.speaker ?? {}, whisper: gmIds(), content: `<p><strong>${escapeHTML(state.itemName)}</strong>: hidden creatures on its card (GM only).</p>`,
+                flags: { [MODULE_ID]: { ledger } } }).catch(error => (console.warn(`${MODULE_ID} | ledger`, error), null));
+            if (made) state.ledgerId = made.id;
+        }
+        const stored = state.ledgerId ? game.messages.get(state.ledgerId)?.flags?.[MODULE_ID]?.ledger : null;
+        if (!stored || stable(stored) !== stable(ledger)) return false;
+    }
+    if (!message) return true;
+    await message.update({ [`flags.${MODULE_ID}.card`]: state }).catch(error => console.warn(`${MODULE_ID} | card`, error));
+    const stored = (game.messages.get(message.id) ?? message).flags?.[MODULE_ID]?.card;
+    return Boolean(stored) && stable(stored) === stable(state);
+}
+
+/** JSON with every object's keys sorted: a stored flag compared with what was written, whatever order Foundry's merge left its keys in. */
+function stable(value) {
+    if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+    if (value && typeof value === "object") return `{${Object.keys(value).filter(key => value[key] !== undefined).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(",")}}`;
+    return JSON.stringify(value) ?? "null";
+}
+
+/** A patch merged into the state (objects merged key by key; arrays and values replaced). */
+function mergePatch(target, patch) {
+    for (const [key, value] of Object.entries(patch ?? {})) {
+        if (value && typeof value === "object" && !Array.isArray(value) && target[key] && typeof target[key] === "object" && !Array.isArray(target[key])) mergePatch(target[key], value);
+        else target[key] = clone(value);
+    }
+    return target;
+}
+
+/** The card's scene: where its impulse was used. */
+function cardSceneId(state, message) {
+    return state.sceneId ?? fromUuidSync(state.sourceTokenUuid)?.parent?.id ?? message?.speaker?.scene ?? null;
+}
+
+// (A row's place on the card: one creature once — a linked actor's second token is the same creature —, and no more than the printed number.)
+function admitRows(state, rows, entries) {
+    const max = Number(state.plan.targeting.maxTargets) || null;
+    for (const entry of entries) {
+        if (rows.some(row => row.tokenUuid === entry.tokenUuid)) continue;
+        const same = rows.find(row => row.actorUuid && row.actorUuid === entry.actorUuid && !row.excluded);
+        if (same) Object.assign(entry, { excluded: true, problem: "the same creature as another row" });
+        else if (max && !entry.excluded && rows.filter(row => !row.excluded).length >= max) Object.assign(entry, { excluded: true, problem: `over the limit of ${max}` });
+        rows.push(entry);
+    }
+}
+
 const OPS = {
-    async create({ state }, userId) {
+    async create({ state }) {
         const actor = fromUuidSync(state.sourceActorUuid);
+        // (A new card starts open and empty of results, whatever the asking client sent.)
+        Object.assign(state, { status: "open", receipts: {}, pending: null, log: [], missing: [], failures: [], ledgerId: null, creationsPlaced: false, stagedCreations: null, spellResolved: false, spellLog: null, regionUuid: null });
+        const rows = [];
+        admitRows(state, rows, state.targets.map(entry => ({ ...entry, secret: entry.secret || isHiddenToken(entry.tokenUuid) })));
+        state.targets = rows.filter(row => !row.secret);
+        const ledger = { cardId: state.id, targets: rows.filter(row => row.secret), log: [] };
+        if (ledger.targets.length && !(await saveCard(null, state, ledger))) {
+            ui.notifications?.error?.(`${state.itemName}: its hidden creatures couldn't be kept private, so no card was posted.`);
+            return { status: "failed" };
+        }
         const message = await ChatMessage.create({
             speaker: ChatMessage.getSpeaker({ actor }),
             content: `<div class="pf2e-kin-card-title"><strong>${escapeHTML(state.itemName)}</strong> — impulse resolution</div>`,
@@ -224,57 +400,74 @@ const OPS = {
         }
         return { status: "created", messageId: message?.id };
     },
-    async update({ messageId, patch }) {
-        const message = game.messages.get(messageId);
-        const state = stateOf(message);
-        if (!state || state.status === "applied") return { status: "locked" };
-        foundry.utils.mergeObject(state, patch);
-        await message.update({ [`flags.${MODULE_ID}.card`]: state });
-        return { status: "updated" };
+    async update({ patch }, userId, card) {
+        mergePatch(card.state, patch);
+        return { status: (await card.save()) ? "updated" : "failed" };
     },
-    async target({ messageId, targetId, patch }) {
-        const message = game.messages.get(messageId);
-        const state = stateOf(message);
-        const target = state?.targets.find(entry => entry.id === targetId);
-        if (!target || state.status === "applied") return { status: "locked" };
-        Object.assign(target, patch);
-        await message.update({ [`flags.${MODULE_ID}.card`]: state });
-        return { status: "updated" };
+    async target({ targetId, patch }, userId, card) {
+        const row = card.row(targetId);
+        if (!row) return { status: "locked" };
+        // (Being applied: only the GM's exclusion of a row nothing has reached yet.)
+        if (card.state.status !== "open" && (Object.keys(patch).some(key => key !== "excluded") || row.applied)) return { status: "locked" };
+        Object.assign(row, patch);
+        if ("excluded" in patch && !patch.excluded) delete row.problem;
+        return { status: (await card.save()) ? "updated" : "failed" };
     },
-    async addTargets({ messageId, tokenUuids }) {
-        const message = game.messages.get(messageId);
-        const state = stateOf(message);
-        if (!state || state.status === "applied") return { status: "locked" };
+    async addTargets({ tokenUuids }, userId, card) {
+        const { state } = card;
         const actor = fromUuidSync(state.sourceActorUuid);
-        for (const uuid of tokenUuids) {
-            if (state.targets.some(entry => entry.tokenUuid === uuid)) continue;
+        const rows = card.rows();
+        const fresh = [];
+        for (const uuid of tokenUuids ?? []) {
             const token = fromUuidSync(uuid);
-            if (token?.actor) { const entry = targetEntry(token); entry.ally = isAlly(actor, entry); state.targets.push(entry); }
+            if (!token?.actor || (token.parent?.id ?? null) !== (cardSceneId(state, card.message) ?? token.parent?.id ?? null)) continue;
+            const entry = targetEntry(token);
+            entry.ally = isAlly(actor, entry);
+            fresh.push(entry);
         }
-        await message.update({ [`flags.${MODULE_ID}.card`]: state });
-        return { status: "updated" };
+        admitRows(state, rows, fresh);
+        for (const entry of fresh) if (rows.includes(entry)) (entry.secret ? card.ledger.targets : state.targets).push(entry);
+        return { status: (await card.save()) ? "updated" : "failed" };
     },
-    async apply({ messageId }, userId) {
-        return applyCard(game.messages.get(messageId), userId);
+    async apply(payload, userId, card) {
+        return applyCard(card, payload);
+    },
+    async reconcile(payload, userId, card) {
+        return applyCard(card, payload);
     },
     /** A spell-equivalent through the spell module; repeatable (a wall's region drawn and selected first, then again). */
-    async spell({ messageId }) {
-        const message = game.messages.get(messageId);
-        const state = stateOf(message);
+    async spell(payload, userId, card) {
+        const { message, state } = card;
         const actor = await fromUuid(state.sourceActorUuid);
         const item = await fromUuid(state.itemUuid).catch(() => null);
-        const targets = await documentsFor(state);
+        const { map: targets } = await documentsFor(card.rows().filter(row => !row.excluded));
         const log = await resolveSpellEquivalent(actor, state.plan, { sourceActor: actor, item, plan: state.plan, instanceId: state.id, targets, shapeMessageId: spellLikeView(message) ? message.id : null }, state);
         await message.update({ [`flags.${MODULE_ID}.card.spellLog`]: log.join(" "), [`flags.${MODULE_ID}.card.spellResolved`]: !/couldn't|by hand|no automatic/.test(log.join(" ")) });
         return { status: "spell", log };
     },
-    async cancel({ messageId }) {
-        const message = game.messages.get(messageId);
-        const state = stateOf(message);
-        if (!state || state.status === "applied") return { status: "locked" };
-        state.status = "cancelled";
-        await message.update({ [`flags.${MODULE_ID}.card`]: state });
-        return { status: "cancelled" };
+    async cancel(payload, userId, card) {
+        card.state.status = "cancelled";
+        return { status: (await card.save()) ? "cancelled" : "failed" };
+    },
+    /** The impulse's area: a Region the asking user placed on the card's scene after the card, not another card's. */
+    async useRegion({ regionUuid, tokenUuids }, userId, card) {
+        const { state, message } = card;
+        const region = fromUuidSync(regionUuid);
+        const why = regionRefusal(region, state, message, userId);
+        if (why) { tellUser(userId, `${state.itemName}: ${why}.`); return { status: "refused", reason: why }; }
+        state.regionUuid = region.uuid;
+        state.areaCenter = { x: region.shapes?.[0]?.x ?? null, y: region.shapes?.[0]?.y ?? null };
+        if (!(await card.save())) return { status: "failed" };
+        if (tokenUuids?.length) await OPS.addTargets({ tokenUuids }, userId, loadCard(message.id));
+        return { status: "updated" };
+    },
+    /** Creations' points staged by the owner on the card's scene; made when the GM applies (or confirms after). */
+    async stageCreations({ placements, sceneId }, userId, card) {
+        const { state, message } = card;
+        if (state.creationsPlaced) return { status: "locked" };
+        if (sceneId !== cardSceneId(state, message)) { tellUser(userId, `${state.itemName}: place its creations on the scene where it was used.`); return { status: "refused" }; }
+        state.stagedCreations = placements;
+        return { status: (await card.save()) ? "staged" : "failed" };
     },
     ...blastOps
 };
@@ -282,10 +475,31 @@ const OPS = {
 /** Other modules' card operations (creations, spells): registered at load to keep imports one-way. */
 export function registerOp(name, handler) { OPS[name] = handler; }
 
-async function runOp(op, payload, userId) {
-    const handler = OPS[op];
-    if (!handler) throw new Error(`Unknown card operation: ${op}`);
-    return handler(payload, userId);
+// ---------------------------------------------------------------- Regions placed for a card
+
+// (Who placed each Region this session, as Foundry's createRegion hook reports it on every client: a Region carries no author of its own.)
+const REGIONS_MADE = Symbol.for(`${MODULE_ID}.regionsMade`);
+export function onRegionCreated(region, options, userId) {
+    (globalThis[REGIONS_MADE] ??= new Map()).set(region.uuid, { userId, at: Date.now() });
+}
+const madeBy = region => globalThis[REGIONS_MADE]?.get(region?.uuid) ?? null;
+
+function regionRefusal(region, state, message, userId) {
+    if (!region) return "place the impulse's area first";
+    if ((region.parent?.id ?? null) !== cardSceneId(state, message)) return "that area is on another scene";
+    const made = madeBy(region);
+    if (!made || made.userId !== userId) return "use an area you placed for this card (place it again)";
+    if (Number(message?.timestamp ?? 0) && made.at < Number(message.timestamp)) return "that area was placed before this card";
+    if (region.flags?.[MODULE_ID]?.instance && region.flags[MODULE_ID].instance !== state.id) return "that area belongs to another impulse";
+    const taken = game.messages.contents?.some?.(other => other.id !== message?.id && other.flags?.[MODULE_ID]?.card?.regionUuid === region.uuid && other.flags[MODULE_ID].card.status !== "cancelled");
+    return taken ? "another card already uses that area" : null;
+}
+
+/** The Region the user just placed for this card (their latest on its scene since the card). */
+function latestRegionFor(message, state) {
+    const scene = game.scenes?.get?.(cardSceneId(state, message)) ?? canvas.scene;
+    const regions = [...(scene?.regions ?? [])].filter(region => !regionRefusal(region, state, message, game.user.id));
+    return regions.sort((a, b) => (madeBy(b)?.at ?? 0) - (madeBy(a)?.at ?? 0))[0] ?? null;
 }
 
 // ---------------------------------------------------------------- rolls (on the clicking user's client)
@@ -313,6 +527,8 @@ async function rollSave(message, state, target, event) {
         traits: [...new Set([...(state.plan.traits ?? []), ...(check.traits ?? []), ...countsAsDomains(state.countsAs).traits])],
         modifiers,
         skipDialog: skipCheckDialog(event),
+        // (A hidden creature's save: the GMs only.)
+        ...(target.secret ? { rollMode: "gmroll" } : {}),
         createMessage: true
     });
     if (!roll) return;
@@ -344,7 +560,7 @@ async function rollAttack(message, state, target, index, event) {
     const roll = await statistic.roll({
         target: actor, dc: { slug: defense }, attackNumber, item: item ?? undefined, modifiers,
         traits: [...new Set([...state.plan.traits, ...countsAsDomains(state.countsAs).traits])], extraRollOptions: ["item:trait:impulse", ...state.plan.traits.map(trait => `item:trait:${trait}`), attack.melee ? "melee" : "ranged", `action:cost:${state.plan.activation.time}`, ...countsAsDomains(state.countsAs).options],
-        label: `${state.itemName}: impulse attack`, damaging: true,
+        label: `${state.itemName}: impulse attack`, damaging: true, ...(target.secret ? { rollMode: "gmroll" } : {}),
         skipDialog: skipCheckDialog(event)
     });
     if (!roll) return;
@@ -372,94 +588,194 @@ async function rollDamage(message, state, kind = "damage") {
 
 // ---------------------------------------------------------------- applying (active GM)
 
-async function documentsFor(state) {
-    const map = new Map();
-    for (const target of state.targets) {
-        const token = await fromUuid(target.tokenUuid).catch(() => null);
-        const actor = token?.actor ?? await fromUuid(target.actorUuid).catch(() => null);
-        map.set(target.id, { actor, token });
+/**
+ * The rows' documents, each checked against what the card recorded: the token still there, still the same actor, on the card's scene.
+ * Returns { map: id → { actor, token }, problems: [{ rowId, text }] }.
+ */
+async function documentsFor(rows, sceneId = null) {
+    const map = new Map(), problems = [];
+    for (const row of rows) {
+        const token = await fromUuid(row.tokenUuid).catch(() => null);
+        const document = token?.document ?? token;
+        const actor = document?.actor ?? null;
+        let problem = null;
+        if (!document) problem = "its token is gone";
+        else if (!actor || (row.actorUuid && actor.uuid !== row.actorUuid)) problem = "its token's creature changed";
+        else if (sceneId && document.parent?.id && document.parent.id !== sceneId) problem = "its token is on another scene";
+        if (problem) problems.push({ rowId: row.id, text: problem });
+        else map.set(row.id, { actor, token: document });
     }
-    return map;
+    return { map, problems };
 }
 
-async function applyCard(message, userId) {
-    const state = stateOf(message);
-    if (!state || state.status !== "open") return { status: "locked" };
+// (Changes keyed by what they do and to whom, so a retry finds each one's record: "damage:<row>:0".)
+function keyChanges(changes) {
+    const seen = new Map();
+    return changes.map(change => {
+        const base = `${change.op}:${change.target ?? "-"}`;
+        const n = seen.get(base) ?? 0;
+        seen.set(base, n + 1);
+        return { key: `${base}:${n}`, change };
+    });
+}
+
+const REACHES = { attack: "roll the attack", save: "no save yet" };
+
+/**
+ * Apply a card, once. Checked first (the rows' creatures, the rolls it needs, a recipient for healing); then reserved, and each change made
+ * and recorded on the card before the next. A change that fails is named and left for a retry (only what failed runs again) or the GM's
+ * exclusion of its row; a record that can't be written stops everything until the GM says whether that step happened.
+ */
+async function applyCard(card, { choice = null } = {}) {
+    const { message, state, ledger } = card;
+    if (!["open", "partial", "applying"].includes(state.status)) return { status: "locked" };
     if (state.disrupted) return { status: "disrupted" };
-    // (A counterspell can be answered after the card posts: checked again now.)
-    const lost = state.countsAs === "spell" ? spellLost(message) : null;
-    const view = state.countsAs === "spell" ? spellLikeView(message) : null;
-    for (const target of state.targets) if (view?.targetMisses?.includes(target.actorUuid)) Object.assign(target, { excluded: true, missed: true });
-    if (lost) {
-        state.disrupted = { reason: lost.reason ?? "countered" };
-        await message.update({ [`flags.${MODULE_ID}.card`]: state });
-        return { status: "lost" };
-    }
+    const plan = state.mode ? modePlan(state.plan, state.mode) : state.plan;
+    const r = plan.resolution;
     const sourceActor = await fromUuid(state.sourceActorUuid);
     const sourceToken = state.sourceTokenUuid ? await fromUuid(state.sourceTokenUuid).catch(() => null) : null;
     const item = await fromUuid(state.itemUuid).catch(() => null);
-    const plan = state.mode ? modePlan(state.plan, state.mode) : state.plan;
-    const instanceId = state.id;
-    const targets = await documentsFor(state);
-    const centredOnArea = plan.targeting.area && ["burst", "cylinder"].includes(plan.targeting.area.type) && state.areaCenter?.x != null;
-    const context = { sourceActor, sourceToken, item, plan, instanceId, damageJSON: state.damage?.json ?? null, healingTotal: state.healing?.total ?? null, dc: state.dc, targets, regionUuid: state.regionUuid ?? null,
-        areaCenter: centredOnArea ? state.areaCenter : null, answers: state.answers, countsAs: state.countsAs };
-    const log = [];
-    const r = plan.resolution;
-    // The family's changes.
+    const sceneId = cardSceneId(state, message);
+    // (A step started whose record never landed: the GM says whether it happened.)
+    if (state.pending && !state.receipts?.[state.pending]) {
+        if (choice === "done") state.receipts = { ...state.receipts, [state.pending]: "(marked done by the GM)" };
+        else if (choice !== "again") return { status: "reconcile", step: state.pending };
+        state.pending = null;
+    }
+    const first = state.status === "open";
+    if (first) {
+        // (A counterspell can be answered after the card posts: checked again now.)
+        const lost = state.countsAs === "spell" ? spellLost(message) : null;
+        const view = state.countsAs === "spell" ? spellLikeView(message) : null;
+        for (const row of card.rows()) if (view?.targetMisses?.includes(row.actorUuid)) Object.assign(row, { excluded: true, missed: true });
+        if (lost) {
+            state.disrupted = { reason: lost.reason ?? "countered" };
+            await card.save();
+            return { status: "lost" };
+        }
+    }
+    const included = card.rows().filter(row => !row.excluded);
+    const { map: targets, problems } = await documentsFor(included, sceneId);
+    const missing = [...problems];
+    // (One creature once, and the printed limit.)
+    const seen = new Set();
+    for (const row of included) {
+        if (row.actorUuid && seen.has(row.actorUuid)) missing.push({ rowId: row.id, text: "the same creature as another row" });
+        seen.add(row.actorUuid);
+    }
+    const max = Number(plan.targeting.maxTargets) || null;
+    if (max && included.length > max) missing.push({ rowId: null, text: `${included.length} creatures are included; the limit is ${max} — exclude some` });
+    const attack = r.kind === "attack" || (r.kind === "blast" && !r.blast?.native);
+    if (attack || r.check) for (const row of included) if (!row.degree) missing.push({ rowId: row.id, text: attack ? REACHES.attack : REACHES.save });
     let changes = [];
-    if (r.kind === "attack" || (r.kind === "blast" && !r.blast?.native)) changes = resolveAttack(plan, { targets: state.targets.filter(t => !t.excluded && t.degree), answers: state.answers }).changes;
-    else if (r.check) changes = resolveSave(plan, { targets: state.targets.filter(t => !t.excluded), answers: state.answers, damageTaken: state.damageTaken ?? null }).changes;
+    if (attack) changes = resolveAttack(plan, { targets: included.filter(t => t.degree), answers: state.answers }).changes;
+    else if (r.check) changes = resolveSave(plan, { targets: included, answers: state.answers, damageTaken: state.damageTaken ?? null }).changes;
     // (Turn the Wheel of Seasons' spring: temporary HP to each targeted ally.)
-    if (r.modeTempHp) for (const target of state.targets.filter(t => !t.excluded)) changes.push({ op: "tempHp", target: target.id, amount: r.modeTempHp.amount });
+    if (r.modeTempHp) for (const row of included) changes.push({ op: "tempHp", target: row.id, amount: r.modeTempHp.amount });
     // (Calcifying Sand: resistance to the triggering attack's physical damage.)
     if (r.reaction?.kind === "resistance") changes.push({ op: "effect", target: "source", effect: { generated: "reaction-resistance", name: `${plan.source.name}: resistance`, rules: [{ key: "Resistance", type: r.reaction.types.includes("physical") ? ["physical"] : r.reaction.types, value: r.reaction.value }], duration: { kind: "source-turn", edge: "end", current: true } } });
-    if (r.healing && state.healing) changes.push(...resolveHealing(plan, { targets: healingRecipients(state, sourceActor) }).changes.map(change => change.op === "heal" ? { ...change, amount: state.healing.total } : change));
+    if (r.healing) {
+        // (Healing goes to the creatures chosen — the kineticist itself when it's chosen —, never to the kineticist by default.)
+        const recipients = included.map(row => ({ ...row, immune: immuneTo(row, state) }));
+        for (const row of recipients.filter(t => t.immune)) noticeImmunity({ actor: fromUuidSync(row.actorUuid), target: row.name, blocked: state.plan.source.name, why: "temporarily immune to this impulse" });
+        if (!recipients.length) missing.push({ rowId: null, text: "choose who regains Hit Points (target the creature — the kineticist itself too — and add it)" });
+        else if (!state.healing) missing.push({ rowId: null, text: "roll the healing first" });
+        else changes.push(...resolveHealing(plan, { targets: recipients }).changes.map(change => change.op === "heal" ? { ...change, amount: state.healing.total } : change));
+    }
     // Effects the impulse gives (PF2e's linked ones or generated): on the kineticist, or on its targets.
     for (const effect of r.effects ?? []) {
         if (effect.stance || (plan.lifecycle.stance && /^Stance:/.test(effect.name ?? ""))) continue;
         if (r.healing && effect.recipient === "targets") continue;
-        const recipients = effect.recipient === "self" || (!state.targets.length && effect.recipient !== "targets") ? ["source"] : effect.recipient === "targets" ? state.targets.filter(t => !t.excluded).map(t => t.id) : [];
+        const recipients = effect.recipient === "self" || (!card.rows().length && effect.recipient !== "targets") ? ["source"] : effect.recipient === "targets" ? included.map(t => t.id) : [];
         const extra = r.retaliation && effect.recipient === "targets" ? { retaliation: { damage: r.retaliation.damage } } : {};
         for (const id of recipients) changes.push({ op: "effect", target: id, effect: { ...effect, duration: effect.duration ?? plan.lifecycle.duration ?? null, flags: { kind: "impulse-effect", ...extra } } });
     }
     if (r.tempHp && !r.modes) changes.push({ op: "tempHp", target: "source", amount: r.tempHp.amount });
+    const notes = [];
     // Junctions the kineticist accepted.
     for (const element of state.junctions.accepted ?? []) {
         const offer = state.junctions.offers.find(entry => entry.element === element);
         if (!offer?.change) continue;
         const change = clone(offer.change);
         if (change.effect?.generated === "metal-junction") change.effect.flags = { retaliation: { ...change.effect.retaliation, type: state.junctions.choices?.metal ?? "piercing" } };
-        if (change.op === "move") { log.push("Water impulse junction: move the chosen creature 5 feet (10 in water) — use the target's push button."); continue; }
+        if (change.op === "move") { notes.push("Water impulse junction: move the chosen creature 5 feet (10 in water) — use the target's push button."); continue; }
         changes.push(change);
     }
-    log.push(...await applyChanges(changes, context));
-    if (state.junctions.accepted?.length) await sourceActor.setFlag(MODULE_ID, "junctionRound", roundKey(game.combat, game.time.worldTime));
-    // Families that act on the scene or the kineticist.
-    if (r.kind === "stance" || plan.lifecycle.stance) log.push(...await applyStance(sourceActor, plan, context, state));
-    if (r.armor) log.push(...await applyArmor(sourceActor, plan, context));
-    if (r.creations?.length && !state.creationsPlaced) log.push("Creations: use “Place creations” on the card (they're placed where you click).");
-    if (r.kind === "spell" && !state.spellResolved) log.push(`${r.spell.name}: use “Resolve the spell” on the card (the spell module's card follows).`);
-    // The impulse's own lifetime (Sustain, area, creations, stances): its tracking Effect on the kineticist.
+    if (changes.some(change => change.op === "damage" && change.amount == null && !change.components) && !state.damage?.json) missing.push({ rowId: null, text: "roll the damage first" });
+    if (missing.length) {
+        state.missing = missing;
+        await card.save();
+        return { status: "incomplete", missing };
+    }
+    state.missing = [];
+    const context = { sourceActor, sourceToken, item, plan, instanceId: state.id, damageJSON: state.damage?.json ?? null, healingTotal: state.healing?.total ?? null, dc: state.dc, targets, regionUuid: state.regionUuid ?? null,
+        areaCenter: plan.targeting.area && ["burst", "cylinder"].includes(plan.targeting.area.type) && state.areaCenter?.x != null ? state.areaCenter : null, answers: state.answers, countsAs: state.countsAs };
+    const secretRows = new Set(ledger.targets.map(row => row.id));
+    // The steps, each with its record key: the changes, then what acts on the scene or the kineticist.
+    const steps = keyChanges(changes).map(({ key, change }) => ({ key, secret: secretRows.has(change.target), run: async () => [await applyChange(change, context)] }));
+    if (state.junctions.accepted?.length) steps.push({ key: "junction-round", run: async () => { await sourceActor.setFlag(MODULE_ID, "junctionRound", roundKey(game.combat, game.time.worldTime)); return []; } });
+    if (r.kind === "stance" || plan.lifecycle.stance) steps.push({ key: "stance", run: () => applyStance(sourceActor, plan, context, state) });
+    if (r.armor) steps.push({ key: "armor", run: () => applyArmor(sourceActor, plan, context) });
+    if (r.creations?.length && state.stagedCreations?.length && !state.creationsPlaced) steps.push({ key: "creations", run: async () => { const made = await commitCreations(state); state.creationsPlaced = true; return [`Placed: ${made.join(", ")}`]; } });
     const lifecycle = impulseLifecycle(plan);
-    if (lifecycle.tracked) log.push(...await startTracker(sourceActor, plan, context, state));
+    if (lifecycle.tracked) steps.push({ key: "tracker", run: () => startTracker(sourceActor, plan, context, state) });
     // Overflow: the kinetic aura deactivates.
-    if (state.overflow?.pending) { await endKineticAura(sourceActor, `${plan.source.name} (overflow)`); log.push("Overflow: the kinetic aura deactivates."); }
+    if (state.overflow?.pending) steps.push({ key: "overflow", run: async () => { await endKineticAura(sourceActor, `${plan.source.name} (overflow)`); return ["Overflow: the kinetic aura deactivates."]; } });
     // (The multiple attack penalty: each impulse attack roll, and a 1-action impulse counting as a Strike, adds to this turn's count.)
-    const attacks = state.targets.filter(t => t.degree && (r.attack || r.blast?.elements)).length;
-    if (attacks || state.countsAs === "strike") await countAttack(sourceActor, Math.max(attacks, state.countsAs === "strike" ? 1 : 0));
-    state.status = "applied";
-    state.log = [...(state.log ?? []), ...log];
-    for (const target of state.targets) if (!target.excluded) target.applied = true;
-    await message.update({ [`flags.${MODULE_ID}.card`]: state });
-    return { status: "applied", log };
+    const attacks = included.filter(t => t.degree && (r.attack || r.blast?.elements)).length;
+    if (attacks || state.countsAs === "strike") steps.push({ key: "attack-count", run: async () => { await countAttack(sourceActor, Math.max(attacks, state.countsAs === "strike" ? 1 : 0)); return []; } });
+    // Reserved: nothing else changes the card while it's applied.
+    state.status = "applying";
+    state.receipts ??= {};
+    if (!(await card.save())) return stopped(card, "the card couldn't be reserved for applying; nothing was applied");
+    const failed = [];
+    for (const step of steps) {
+        if (state.receipts[step.key]) continue;
+        state.pending = step.key;
+        if (!(await card.save())) return stopped(card, "the card couldn't record the next step; nothing more was applied");
+        let lines;
+        try { lines = await (step.secret ? privately(step.run) : step.run()); }
+        catch (error) {
+            console.error(`${MODULE_ID} | ${step.key} failed`, error);
+            failed.push({ key: step.key, text: error.message, secret: step.secret });
+            state.pending = null;
+            continue;
+        }
+        (step.secret ? ledger.log : state.log).push(...(lines ?? []));
+        state.receipts[step.key] = step.secret ? true : (lines ?? []).join(" ") || true;
+        state.pending = null;
+        if (!(await card.save())) return stopped(card, `“${step.key}” was done but couldn't be recorded — check it, then mark it done or run it again`);
+    }
+    if (first) state.log.push(...notes);
+    if (r.creations?.length && !state.creationsPlaced) state.log.push("Creations: use “Place creations” on the card, then the GM confirms them.");
+    if (r.kind === "spell" && !state.spellResolved) state.log.push(`${r.spell.name}: use “Resolve the spell” on the card (the spell module's card follows).`);
+    // (A row is applied when every change to it is recorded.)
+    const keyed = keyChanges(changes);
+    for (const row of included) row.applied = keyed.filter(({ change }) => change.target === row.id).every(({ key }) => state.receipts[key]);
+    state.failures = failed.map(({ key, text, secret }) => ({ key, text: secret ? "a hidden creature's change failed (see the GM ledger)" : `${key}: ${text}` }));
+    for (const failure of failed.filter(entry => entry.secret)) ledger.log.push(`${failure.key} failed — ${failure.text}`);
+    state.status = failed.length ? "partial" : "applied";
+    if (!(await card.save())) return stopped(card, "everything was applied but the card couldn't say so; press Apply again to finish");
+    if (failed.length) ui.notifications?.warn?.(`${state.itemName}: ${failed.length} change(s) failed — retry Apply for them, or exclude their rows.`);
+    return { status: state.status, log: state.log, failed: failed.map(entry => entry.key) };
 }
 
-function healingRecipients(state, sourceActor) {
-    const recipients = state.targets.filter(t => !t.excluded).map(t => ({ ...t, immune: immuneTo(t, state) }));
-    for (const target of recipients.filter(t => t.immune)) noticeImmunity({ actor: fromUuidSync(target.actorUuid), target: target.name, blocked: state.plan.source.name, why: "temporarily immune to this impulse" });
-    if (!recipients.length && sourceActor) return [{ id: "source", name: sourceActor.name }];
-    return recipients;
+/** Applying stopped: the GMs told, the card left as it stands for the next Apply or the GM's answer. */
+async function stopped(card, why) {
+    ui.notifications?.error?.(`${card.state.itemName}: ${why}.`);
+    await ChatMessage.create({ speaker: card.message?.speaker ?? {}, whisper: gmIds(), content: `<p><strong>${escapeHTML(card.state.itemName)}</strong>: ${escapeHTML(why)}.</p>` }).catch(() => null);
+    return { status: "stopped", reason: why };
+}
+
+// (Chat messages made while a hidden creature's change is applied — PF2e's damage message, a rider's roll — go to the GMs only.)
+const PRIVATE = Symbol.for(`${MODULE_ID}.private`);
+async function privately(fn) {
+    globalThis[PRIVATE] = (globalThis[PRIVATE] ?? 0) + 1;
+    try { return await fn(); } finally { globalThis[PRIVATE] -= 1; }
+}
+export function onPreCreateMessage(message, data, options, userId) {
+    if (!(globalThis[PRIVATE] > 0) || userId !== game.user?.id) return;
+    message.updateSource?.({ whisper: gmIds(), blind: false });
 }
 
 function immuneTo(target, state, notice = false) {
@@ -475,6 +791,12 @@ function immuneTo(target, state, notice = false) {
 export function renderCard(message, html) {
     const state = stateOf(message);
     if (!state) return;
+    // (The GM sees the hidden creatures' rows and what was applied to them, from the ledger; nobody else has it.)
+    if (game.user.isGM) {
+        const ledger = ledgerOf(state);
+        state.targets = [...state.targets, ...ledger.targets];
+        state.secretLog = ledger.log;
+    }
     const root = html.querySelector?.(".message-content") ?? html;
     root.querySelector(".pf2e-kin-card")?.remove();
     const element = document.createElement("section");
@@ -494,6 +816,7 @@ function cardHTML(message, state) {
     const r = plan.resolution;
     const owner = canRollFor(state.sourceActorUuid);
     const locked = state.status !== "open";
+    const gm = game.user.isGM;
     const parts = [];
     parts.push(`<p class="pf2e-kin-meta">Level ${plan.level} · class DC ${escapeHTML(state.dc ?? "?")}${plan.kineticist.overflow ? " · <strong>overflow</strong>" : ""}${plan.automation.level === "guided" ? " · <em>guided</em>" : ""}</p>`);
     if (state.countsAs) parts.push(`<p class="pf2e-kin-counts">Counts as ${state.countsAs === "strike" ? "a Strike (Strike modifiers and triggers apply; it uses this turn's multiple attack penalty" : "a spell (spell modifiers apply; it can be counterspelled and spellshaped, and spellcasting restrictions apply"}) as well as an impulse.${state.attackNumber > 1 ? ` This turn's attack number: ${state.attackNumber}.` : ""}</p>`);
@@ -507,21 +830,23 @@ function cardHTML(message, state) {
     }
     if (state.rage) parts.push(`<p class="pf2e-kin-rage">Elemental Instinct: this impulse gains the rage trait while you rage (and so does Sustaining it).</p>`);
     if (plan.targeting.area) parts.push(`<p>Area: ${areaText(plan, state)}</p>`);
-    if (plan.targeting.areaChoices?.length > 1 && !locked) parts.push(`<p>${plan.targeting.areaChoices.map((area, index) => `<button type="button" data-kin="area-choice" data-index="${index}" ${state.areaChoice === index ? "class=\"active\"" : ""}>${escapeHTML(area.label ?? `${area.value}-foot ${area.type}`)}</button>`).join("")}</p>`);
-    if (r.modes?.length) parts.push(modesHTML(state, locked));
-    if (r.casterChoice) parts.push(`<p>${escapeHTML(r.casterChoice.label)}: ${r.casterChoice.options.map(option => `<button type="button" data-kin="caster-choice" data-value="${escapeHTML(option)}" ${state.answers.casterChoice === option ? "class=\"active\"" : ""}>${escapeHTML(option)}</button>`).join("")}</p>`);
-    if (r.stanceChoice) parts.push(`<p>${escapeHTML(r.stanceChoice.label)}: ${r.stanceChoice.options.map(option => `<button type="button" data-kin="caster-choice" data-value="${escapeHTML(option)}" ${state.answers.casterChoice === option ? "class=\"active\"" : ""}>${escapeHTML(option)}</button>`).join("")}</p>`);
+    if (plan.targeting.areaChoices?.length > 1 && !locked && owner) parts.push(`<p>${plan.targeting.areaChoices.map((area, index) => `<button type="button" data-kin="area-choice" data-index="${index}" ${state.areaChoice === index ? "class=\"active\"" : ""}>${escapeHTML(area.label ?? `${area.value}-foot ${area.type}`)}</button>`).join("")}</p>`);
+    if (r.modes?.length) parts.push(modesHTML(state, locked || !owner));
+    if (r.casterChoice) parts.push(`<p>${escapeHTML(r.casterChoice.label)}: ${r.casterChoice.options.map(option => `<button type="button" data-kin="caster-choice" data-value="${escapeHTML(option)}" ${state.answers.casterChoice === option ? "class=\"active\"" : ""} ${locked || !owner ? "disabled" : ""}>${escapeHTML(option)}</button>`).join("")}</p>`);
+    if (r.stanceChoice) parts.push(`<p>${escapeHTML(r.stanceChoice.label)}: ${r.stanceChoice.options.map(option => `<button type="button" data-kin="caster-choice" data-value="${escapeHTML(option)}" ${state.answers.casterChoice === option ? "class=\"active\"" : ""} ${locked || !owner ? "disabled" : ""}>${escapeHTML(option)}</button>`).join("")}</p>`);
     if (plan.movement) parts.push(`<p class="pf2e-kin-move"><strong>Movement (the owner moves the token):</strong> ${plan.movement.steps.map(escapeHTML).join(" ")}</p>`);
-    if (r.kind === "blast" || r.blast) parts.push(renderBlast(message, state, { owner, locked }));
+    if (r.kind === "blast" || r.blast) parts.push(renderBlast(message, state, { owner, locked: locked || !owner }));
     if (r.check || r.attack) parts.push(targetsHTML(state, { owner, locked }));
     else if (plan.targeting.who === "targets" || r.healing || r.effects?.some(effect => effect.recipient === "targets")) parts.push(targetsHTML(state, { owner, locked, noRolls: true }));
     const damage = state.mode ? r.modes?.find(mode => mode.label === state.mode)?.sharedDamage : r.sharedDamage;
     if (damage) parts.push(`<p>Damage: ${escapeHTML(componentsFormula(damage.components))}${state.damage ? ` → <strong>${state.damage.total}</strong>` : ""} ${!locked && owner && !state.damage ? `<button type="button" data-kin="roll-damage">Roll damage</button>` : ""}</p>`);
-    if (r.healing) parts.push(`<p>Healing: ${escapeHTML(componentsFormula(r.healing.components))}${state.healing ? ` → <strong>${state.healing.total}</strong>` : ""} ${!locked && owner && !state.healing ? `<button type="button" data-kin="roll-healing">Roll healing</button>` : ""}${r.healing.variants ? r.healing.variants.map(variant => ` <button type="button" data-kin="healing-variant" data-when="${escapeHTML(variant.when)}" ${state.healingVariant === variant.when ? "class=\"active\"" : ""}>${escapeHTML(variant.when)}: ${escapeHTML(componentsFormula(variant.components))}</button>`).join("") : ""}</p>`);
+    if (r.healing) parts.push(`<p>Healing: ${escapeHTML(componentsFormula(r.healing.components))}${state.healing ? ` → <strong>${state.healing.total}</strong>` : ""} ${!locked && owner && !state.healing ? `<button type="button" data-kin="roll-healing">Roll healing</button>` : ""}${r.healing.variants ? r.healing.variants.map(variant => ` <button type="button" data-kin="healing-variant" data-when="${escapeHTML(variant.when)}" ${state.healingVariant === variant.when ? "class=\"active\"" : ""} ${locked || !owner ? "disabled" : ""}>${escapeHTML(variant.when)}: ${escapeHTML(componentsFormula(variant.components))}</button>`).join("") : ""}</p>`);
     if (r.effects?.length) parts.push(`<p>Effects: ${r.effects.map(effect => `${escapeHTML(effect.name ?? effect.generated)} (${escapeHTML(effect.recipient ?? "self")})`).join(", ")}</p>`);
     if (r.terrain) parts.push(`<p>Area left behind: ${escapeHTML(terrainText(r.terrain))} ${!locked && owner ? `<button type="button" data-kin="use-region">Use the placed area</button>` : ""}${state.regionUuid ? " ✓" : ""}</p>`);
-    if (r.creations?.length) parts.push(`<p>Creations: ${r.creations.map(entry => escapeHTML(creationText(entry))).join("; ")} ${owner && !state.creationsPlaced ? `<button type="button" data-kin="place-creations">Place creations</button>` : state.creationsPlaced ? "✓ placed" : ""}</p>`);
-    if (r.spell) parts.push(`<p>Has the effects of <strong>${escapeHTML(r.spell.name)}</strong> (rank ${r.spell.rank}, class DC ${escapeHTML(state.dc)})${r.spell.adjustments?.length ? `: ${r.spell.adjustments.map(escapeHTML).join(" ")}` : ""}. ${owner ? `<button type="button" data-kin="resolve-spell">Resolve the spell</button>` : ""}${state.spellLog ? ` <em>${escapeHTML(state.spellLog)}</em>` : ""}</p>`);
+    // (Creations: the owner stages their points on the card's scene; they're made when the GM applies, or confirms after.)
+    const staging = owner && !state.creationsPlaced && ["open", "applied"].includes(state.status);
+    if (r.creations?.length) parts.push(`<p>Creations: ${r.creations.map(entry => escapeHTML(creationText(entry))).join("; ")} ${state.creationsPlaced ? "✓ placed" : `${state.stagedCreations?.length ? `(${state.stagedCreations.length} staged) ` : ""}${staging ? `<button type="button" data-kin="place-creations">${state.stagedCreations?.length ? "Place again" : "Place creations"}</button>` : ""}${gm && state.status === "applied" && state.stagedCreations?.length ? ` <button type="button" data-kin="confirm-creations">Make the staged creations (GM)</button>` : ""}`}</p>`);
+    if (r.spell) parts.push(`<p>Has the effects of <strong>${escapeHTML(r.spell.name)}</strong> (rank ${r.spell.rank}, class DC ${escapeHTML(state.dc)})${r.spell.adjustments?.length ? `: ${r.spell.adjustments.map(escapeHTML).join(" ")}` : ""}. ${owner && ["open", "applied"].includes(state.status) ? `<button type="button" data-kin="resolve-spell">Resolve the spell</button>` : ""}${state.spellLog ? ` <em>${escapeHTML(state.spellLog)}</em>` : ""}</p>`);
     if (r.counteract) parts.push(`<p>Counteract: modifier class DC − 10 (${(state.dc ?? 10) - 10}), rank ${r.counteract.rank}${r.counteract.selfOnlyUnless ? " — protects only you unless a critical success" : ""}. ${owner && !locked ? `<button type="button" data-kin="counteract">Roll counteract</button>` : ""}${state.counteract ? ` → <strong>${escapeHTML(state.counteract.text)}</strong>` : ""}</p>`);
     if (r.summon) parts.push(`<p>Summon: a common elemental of level ${r.summon.maxLevel} or lower${r.summon.replacesFamiliar ? ", in your familiar's space (the familiar disappears)" : ""}. ${owner && !locked && !state.summoned ? `<button type="button" data-kin="summon">Choose and summon</button>` : state.summoned ? `✓ ${escapeHTML(state.summoned)}` : ""}</p>`);
     if (r.armor) parts.push(`<p>Armor: AC +${r.armor.acBonus}, Dex cap +${r.armor.dexCap}, check penalty ${r.armor.checkPenalty}, Speed penalty ${r.armor.speedPenalty} ft, Str ${r.armor.strength}, ${escapeHTML(r.armor.group ?? "")}${r.armor.shield ? `; ${escapeHTML(r.armor.shield.base)} in a free hand` : ""}.</p>`);
@@ -531,8 +856,17 @@ function cardHTML(message, state) {
     if (lifecycle.tracked) parts.push(`<p class="pf2e-kin-life">${escapeHTML(lifecycleText(plan))}</p>`);
     const notes = r.notes.filter(entry => entry.audience === "gm" ? game.user.isGM : true);
     if (notes.length) parts.push(`<ul class="pf2e-kin-notes">${notes.map(entry => `<li class="${entry.audience}">${escapeHTML(entry.text)}</li>`).join("")}</ul>`);
-    if (!locked) parts.push(`<div class="pf2e-kin-actions">${game.user.isGM ? `<button type="button" data-kin="apply"><i class="fa-solid fa-check"></i> Apply (GM)</button>` : `<em>The GM confirms and applies.</em>`}${owner || game.user.isGM ? ` <button type="button" data-kin="cancel">Cancel</button>` : ""}</div>`);
-    else parts.push(`<p class="pf2e-kin-status">${state.status === "applied" ? "Applied." : "Cancelled."}</p>${state.log?.length && game.user.isGM ? `<details><summary>What was applied</summary><ul>${state.log.map(line => `<li>${escapeHTML(line)}</li>`).join("")}</ul></details>` : ""}`);
+    // (For the GM: what the card still needs, what failed, a step whose record didn't land.)
+    if (gm) {
+        const nameOf = id => state.targets.find(row => row.id === id)?.name ?? "?";
+        const problems = [...(state.missing ?? []).map(entry => `${entry.rowId ? `${nameOf(entry.rowId)}: ` : ""}${entry.text}`), ...(state.failures ?? []).map(entry => `Failed — ${entry.text}`)];
+        if (problems.length) parts.push(`<ul class="pf2e-kin-notes">${problems.map(text => `<li class="gm">${escapeHTML(text)}</li>`).join("")}</ul>`);
+        if (state.pending && !state.receipts?.[state.pending]) parts.push(`<p class="pf2e-kin-overflow">Applying stopped at “${escapeHTML(state.pending)}”: it may or may not have happened. Check it, then <button type="button" data-kin="reconcile" data-choice="done">It happened</button> <button type="button" data-kin="reconcile" data-choice="again">Run it again</button></p>`);
+    }
+    if (["open", "partial", "applying"].includes(state.status)) parts.push(`<div class="pf2e-kin-actions">${state.status !== "open" ? `<em>${state.status === "partial" ? "Partly applied." : "Being applied."}</em> ` : ""}${gm ? `<button type="button" data-kin="apply"><i class="fa-solid fa-check"></i> ${state.status === "open" ? "Apply" : "Retry Apply"} (GM)</button>` : `<em>The GM confirms and applies.</em>`}${(owner || gm) && state.status === "open" ? ` <button type="button" data-kin="cancel">Cancel</button>` : ""}</div>`);
+    else parts.push(`<p class="pf2e-kin-status">${state.status === "applied" ? "Applied." : "Cancelled."}</p>`);
+    const shownLog = [...(state.log ?? []), ...(state.secretLog ?? [])];
+    if (shownLog.length && gm) parts.push(`<details><summary>What was applied</summary><ul>${shownLog.map(line => `<li>${escapeHTML(line)}</li>`).join("")}</ul></details>`);
     return parts.join("");
 }
 
@@ -556,7 +890,7 @@ function targetsHTML(state, { owner, locked, noRolls = false }) {
         const decisions = targetDecisions(plan, target);
         const degree = target.degree ? `<strong>${(attack ? ATTACK_LABEL : DEGREE_LABEL)[target.degree]}</strong> (${target.total ?? "?"})` : "";
         return `<li data-target="${target.id}" class="${target.excluded ? "excluded" : ""}">
-            <img src="${escapeHTML(target.img)}" width="24" height="24"> ${escapeHTML(target.name)} ${degree}
+            <img src="${escapeHTML(target.img)}" width="24" height="24"> ${escapeHTML(target.name)}${target.secret ? " <em>(hidden: GM only)</em>" : ""} ${degree}${target.problem && game.user.isGM ? ` <em>(${escapeHTML(target.problem)})</em>` : ""}${target.applied ? " ✓" : ""}
             ${canRoll && !target.degree ? `<button type="button" data-kin="${attack ? "roll-attack" : "roll-save"}" data-index="${index}">${attack ? "Attack" : "Save"}</button>` : ""}
             ${decisions.map(decision => `<label title="${escapeHTML(decision.question)}"><input type="checkbox" data-kin="answer" data-id="${decision.id}" ${(state.answers[decision.id] ?? decision.default) ? "checked" : ""} ${locked || !game.user.isGM ? "disabled" : ""}> ${escapeHTML(shortQuestion(decision.question))}</label>`).join("")}
             ${!locked && game.user.isGM ? `<button type="button" data-kin="toggle-target" data-index="${index}" title="Exclude or include">${target.excluded ? "Include" : "Exclude"}</button>` : ""}
@@ -564,7 +898,7 @@ function targetsHTML(state, { owner, locked, noRolls = false }) {
         </li>`;
     }).join("");
     const who = { area: "Creatures in the area", "passed-through": "Creatures passed through", trigger: "The triggering creature", targets: "Targets", aura: "Creatures in your kinetic aura", chosen: "Chosen creatures" }[plan.targeting.who] ?? "Targets";
-    return `<div class="pf2e-kin-targets"><p>${escapeHTML(who)}${plan.targeting.maxTargets ? ` (up to ${plan.targeting.maxTargets})` : ""}: ${!locked ? `<button type="button" data-kin="add-targets">Add current targets</button>` : ""}
+    return `<div class="pf2e-kin-targets"><p>${escapeHTML(who)}${plan.targeting.maxTargets ? ` (up to ${plan.targeting.maxTargets})` : ""}: ${!locked && (owner || game.user.isGM) ? `<button type="button" data-kin="add-targets">Add current targets</button>` : ""}
         ${!locked && game.user.isGM && !noRolls && state.targets.some(t => !t.degree && !t.excluded) && !attack ? `<button type="button" data-kin="roll-all">Roll all saves</button>` : ""}</p><ul>${rows || "<li><em>Target the creatures, then “Add current targets”.</em></li>"}</ul></div>`;
 }
 
@@ -619,7 +953,7 @@ function bindCard(message, element, state) {
     }));
     handle('[data-kin="roll-save"]', (node, event) => rollSave(message, state, state.targets[Number(node.dataset.index)], event));
     handle('[data-kin="roll-attack"]', (node, event) => rollAttack(message, state, state.targets[Number(node.dataset.index)], Number(node.dataset.index), event));
-    handle('[data-kin="roll-all"]', async (node, event) => { for (const target of state.targets) if (!target.degree && !target.excluded) await rollSave(message, stateOf(game.messages.get(message.id)), target, event); });
+    handle('[data-kin="roll-all"]', async (node, event) => { for (const target of state.targets) if (!target.degree && !target.excluded) await rollSave(message, state, target, event); });
     handle('[data-kin="roll-damage"]', () => rollDamage(message, state, "damage"));
     handle('[data-kin="roll-healing"]', () => rollDamage(message, state, "healing"));
     handle('[data-kin="healing-variant"]', node => requestOp("update", { messageId: message.id, patch: { healingVariant: state.healingVariant === node.dataset.when ? null : node.dataset.when } }));
@@ -639,6 +973,8 @@ function bindCard(message, element, state) {
     handle('[data-kin="summon"]', () => import("./creations.js").then(module => module.summonElemental(message, state)));
     handle('[data-kin="apply"]', () => requestOp("apply", { messageId: message.id }));
     handle('[data-kin="cancel"]', () => requestOp("cancel", { messageId: message.id }));
+    handle('[data-kin="reconcile"]', node => requestOp("reconcile", { messageId: message.id, choice: node.dataset.choice }));
+    handle('[data-kin="confirm-creations"]', () => requestOp("placeCreations", { messageId: message.id }));
     blastFamily.bind?.(message, element, state, handle);
 }
 
@@ -661,15 +997,14 @@ async function rollCounteract(message, state) {
     await requestOp("update", { messageId: message.id, patch: { counteract: { degree, text: `${degree}: ${success ? "counteracted" : "not counteracted"}` } } });
 }
 
-/** The impulse's area: the Region the user just placed with the card's template button (the latest one they created on this scene). */
+/** The impulse's area: the Region the user placed for this card on its scene (their latest since the card was posted). */
 async function useLatestRegion(message, state) {
-    const regions = [...(canvas.scene?.regions ?? [])].filter(region => !region.flags?.[MODULE_ID]?.instance).sort((a, b) => (b._stats?.createdTime ?? 0) - (a._stats?.createdTime ?? 0));
-    const region = regions.find(entry => entry._stats?.lastModifiedBy === game.user.id || entry.author?.id === game.user.id) ?? regions[0];
-    if (!region) throw new Error("Place the impulse's area first (its template button on the impulse card).");
+    const region = latestRegionFor(message, state);
+    if (!region) throw new Error("Place the impulse's area for this card first (its template button on the impulse card), on the scene where it was used.");
     // (The creatures in it are the card's targets.)
-    const tokens = (canvas.scene?.tokens ?? []).filter(token => token.actor && region.testPoint?.({ x: token.x + token.width * canvas.grid.size / 2, y: token.y + token.height * canvas.grid.size / 2, elevation: token.elevation ?? 0 }));
-    await requestOp("update", { messageId: message.id, patch: { regionUuid: region.uuid, areaCenter: { x: region.shapes?.[0]?.x ?? null, y: region.shapes?.[0]?.y ?? null } } });
-    if (tokens.length) await requestOp("addTargets", { messageId: message.id, tokenUuids: tokens.map(token => token.uuid) });
+    const scene = region.parent;
+    const tokens = [...(scene?.tokens ?? [])].filter(token => token.actor && region.testPoint?.({ x: token.x + token.width * scene.grid.size / 2, y: token.y + token.height * scene.grid.size / 2, elevation: token.elevation ?? 0 }));
+    await requestOp("useRegion", { messageId: message.id, regionUuid: region.uuid, tokenUuids: tokens.map(token => token.uuid) });
 }
 
 export { stateOf };

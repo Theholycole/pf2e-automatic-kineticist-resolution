@@ -69,7 +69,8 @@ export async function placeCreations(message, state) {
             placements.push({ entry: { ...entry, size }, kind: "token", point });
         }
     }
-    await requestOp("placeCreations", { messageId: message.id, placements });
+    // (Staged on the card for the scene it was used on; the GM's Apply — or confirmation after it — makes them. Suite review 12-20.)
+    await requestOp("stageCreations", { messageId: message.id, placements, sceneId: canvas.scene?.id ?? null });
 }
 
 async function chooseSize(entry) {
@@ -77,15 +78,28 @@ async function chooseSize(entry) {
         buttons: entry.sizes.map(size => ({ action: size, label: { sm: "Small", med: "Medium", lg: "Large", huge: "Huge" }[size] ?? size })), rejectClose: false, close: () => null });
 }
 
-/** The GM's side: tokens, walls, regions and food cards. Registered as a card operation. */
-export async function placeCreationsOp({ messageId, placements }) {
-    const message = game.messages.get(messageId);
-    const state = stateOf(message);
-    if (!state) return { status: "missing" };
+/** The GM confirming staged creations after the card was applied: made once, on the card's scene. Registered as a card operation. */
+export async function placeCreationsOp(payload, userId, card) {
+    const state = card?.state;
+    if (!state?.stagedCreations?.length || state.creationsPlaced) return { status: "locked" };
+    if (state.pending === "creations") return { status: "reconcile", step: "creations" };
+    state.pending = "creations";
+    if (!(await card.save())) return { status: "failed" };
+    const made = await commitCreations(state);
+    state.creationsPlaced = true;
+    state.pending = null;
+    state.receipts = { ...(state.receipts ?? {}), creations: true };
+    state.log = [...(state.log ?? []), `Placed: ${made.join(", ")}`];
+    await card.save();
+    return { status: "placed", made };
+}
+
+/** The GM's side: tokens, walls, regions and food cards, from the card's staged points, on the scene the impulse was used on. */
+export async function commitCreations(state) {
     const actor = await fromUuid(state.sourceActorUuid);
-    const scene = canvas.scene;
+    const scene = (state.sceneId ? game.scenes?.get?.(state.sceneId) : null) ?? canvas.scene;
     const made = [];
-    for (const placement of placements) {
+    for (const placement of state.stagedCreations ?? []) {
         try {
             if (placement.kind === "token" && placement.point) {
                 const base = await creationActor(placement.entry, state, actor);
@@ -104,11 +118,11 @@ export async function placeCreationsOp({ messageId, placements }) {
                     content: `<p><strong>${escapeHTML(placement.entry.name)}</strong>: each 10-foot section has AC ${placement.entry.ac}, Hardness ${placement.entry.hardness}, ${placement.entry.hp} HP. If any section is destroyed, the wall collapses: ${escapeHTML(componentsFormula(placement.entry.onDestroyed.damage))} (basic Reflex, class DC) to each adjacent creature — target them and use the impulse's card again, or roll it from here.</p>`,
                     flags: { [MODULE_ID]: { collapse: { wallUuid: wall?.uuid ?? null, damage: placement.entry.onDestroyed.damage, save: placement.entry.onDestroyed.save, sourceActorUuid: actor.uuid, dc: state.dc } } } });
             } else if (placement.kind === "region") {
-                const size = canvas.grid.size, feet = canvas.grid.distance;
+                const size = scene.grid?.size ?? canvas.grid.size, feet = scene.grid?.distance ?? canvas.grid.distance;
                 const width = (placement.entry.length ?? 5) / feet * size, height = (placement.entry.width ?? 5) / feet * size;
                 await scene.createEmbeddedDocuments("Region", [{ name: `${placement.entry.name} (${actor.name})`, color: "#55aa55", shapes: [{ type: "rectangle", x: placement.point.x, y: placement.point.y, width, height, rotation: 0, hole: false }],
                     behaviors: placement.entry.difficult ? [{ name: `${placement.entry.name}: difficult terrain`, type: "modifyMovementCost", system: { difficulties: { walk: 2, travel: 2 } } }] : [],
-                    flags: { [MODULE_ID]: { instance: state.id, creation: placement.entry.name, cover: placement.entry.cover ?? null, climbDc: placement.entry.climbDc ?? null } } }]);
+                    flags: { [MODULE_ID]: { instance: state.id, made: true, creation: placement.entry.name, cover: placement.entry.cover ?? null, climbDc: placement.entry.climbDc ?? null } } }]);
                 made.push(placement.entry.name);
             } else if (placement.kind === "food") {
                 await foodCard(placement.entry, state, actor);
@@ -116,10 +130,7 @@ export async function placeCreationsOp({ messageId, placements }) {
             }
         } catch (error) { notifyError(`Placing ${placement.entry?.name}`, error); }
     }
-    state.creationsPlaced = true;
-    state.log = [...(state.log ?? []), `Placed: ${made.join(", ")}`];
-    await message.update({ [`flags.${MODULE_ID}.card`]: state });
-    return { status: "placed", made };
+    return made;
 }
 
 /** The world NPC actor a creation's tokens come from (made once per creation and level, updated to the text's statistics). */

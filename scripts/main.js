@@ -2,7 +2,7 @@
 // its own chat cards. Conventions shared with the other PF2e modules: only the active GM acts on hooks; handlers of chat cards skip messages
 // carrying flags.pf2e.context.type; hooks on every Combat update return at once when nothing of the module's is on the scene.
 import { MODULE_ID, SOCKET, escapeHTML, isActiveGM, notifyError, actorFromMessage, tokenOf } from "./utils.js";
-import { openCard, renderCard, onSocket, isImpulse, planFor, registerOp } from "./card.js";
+import { openCard, renderCard, onSocket, isImpulse, planFor, registerOp, onRegionCreated, onPreCreateMessage } from "./card.js";
 import { renderTrackerCard, trackerEnded, trackersOf } from "./tracker.js";
 import * as aura from "./aura.js";
 import * as triggers from "./triggers.js";
@@ -38,6 +38,7 @@ Hooks.once("init", () => {
 Hooks.once("ready", () => {
     game.socket.on(SOCKET, data => {
         if (data?.type === "card-op") void onSocket(data);
+        else if (data?.type === "notice" && data.userId === game.user.id) ui.notifications?.warn?.(data.text);
         else if (data?.type === "eat") void eat(data.messageId, data.eaterUuid).catch(error => notifyError("Eating", error));
     });
     const module = game.modules.get(MODULE_ID);
@@ -106,6 +107,10 @@ Hooks.on("createChatMessage", message => {
 });
 
 // ---------------------------------------------------------------- the aura, trackers, conditions
+
+// (Who placed a Region, for a card's "Use the placed area"; a hidden creature's messages while its change is applied go to the GMs.)
+Hooks.on("createRegion", (region, options, userId) => onRegionCreated(region, options, userId));
+Hooks.on("preCreateChatMessage", (message, data, options, userId) => onPreCreateMessage(message, data, options, userId));
 
 Hooks.on("createItem", item => {
     if (item.type !== "effect" && item.type !== "condition") return;

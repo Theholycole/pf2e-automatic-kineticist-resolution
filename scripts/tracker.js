@@ -46,8 +46,10 @@ export async function startTracker(actor, plan, context, state) {
 async function tagRegion(uuid, instance, plan) {
     const region = await fromUuid(uuid).catch(() => null);
     if (!region) return;
+    // (Bound to this impulse — the card checked it was placed for it —, never one another impulse holds. Suite review 12-20.)
+    if (region.flags?.[MODULE_ID]?.instance && region.flags[MODULE_ID].instance !== instance) return;
     const terrain = plan.resolution.terrain ?? {};
-    await region.update({ name: `${plan.source.name}`, [`flags.${MODULE_ID}`]: { instance, impulse: plan.source.slug, terrain, damage: plan.resolution.sharedDamage?.components ?? null, check: plan.resolution.check ?? null,
+    await region.update({ name: `${plan.source.name}`, [`flags.${MODULE_ID}`]: { instance, bound: true, impulse: plan.source.slug, terrain, damage: plan.resolution.sharedDamage?.components ?? null, check: plan.resolution.check ?? null,
         oncePerRound: Boolean(plan.resolution.oncePerRound || terrain.inArea?.oncePerRound), hits: {} } });
     if (terrain.difficult) await region.createEmbeddedDocuments("RegionBehavior", [{ name: `${plan.source.name}: difficult terrain`, type: "modifyMovementCost", system: { difficulties: { walk: 2, travel: 2 } } }]).catch(error => console.warn(`${MODULE_ID} | difficult terrain`, error));
 }
@@ -125,7 +127,8 @@ export async function trackerEnded(item) {
     }
     await restoreArmor(item.actor, instance);
     for (const scene of game.scenes) {
-        const regions = scene.regions.filter(region => region.flags?.[MODULE_ID]?.instance === instance).map(region => region.id);
+        // (Only Regions this impulse made or was bound to for its card: never another's.)
+        const regions = scene.regions.filter(region => region.flags?.[MODULE_ID]?.instance === instance && (region.flags[MODULE_ID].bound || region.flags[MODULE_ID].made)).map(region => region.id);
         if (regions.length) await scene.deleteEmbeddedDocuments("Region", regions).catch(() => null);
         const tokens = scene.tokens.filter(token => token.flags?.[MODULE_ID]?.instance === instance).map(token => token.id);
         if (tokens.length) await scene.deleteEmbeddedDocuments("Token", tokens).catch(() => null);

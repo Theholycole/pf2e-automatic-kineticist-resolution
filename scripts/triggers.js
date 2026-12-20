@@ -130,7 +130,9 @@ async function runLater(message) {
     let degree = "failure";
     if (data.save) {
         const roll = await (token.actor.saves?.[data.save.statistic] ?? token.actor.getStatistic(data.save.statistic))?.roll({ dc: { value: classDC(source) ?? 10 }, origin: source ?? undefined, extraRollOptions: ["item:trait:impulse", "area-effect"], createMessage: true, skipDialog: true });
-        degree = degreeKey(roll?.degreeOfSuccess) ?? "failure";
+        degree = degreeKey(roll?.degreeOfSuccess);
+        // (No roll — a closed dialog —: nothing applied, the card stays open. Suite review 12-20.)
+        if (!degree) throw new Error("the save wasn't rolled; nothing was applied");
     }
     const multiplier = data.save?.basic ? { criticalSuccess: 0, success: 0.5, failure: 1, criticalFailure: 2 }[degree] : data.save ? (["failure", "criticalFailure"].includes(degree) ? 1 : 0) : 1;
     const changes = [];

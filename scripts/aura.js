@@ -174,6 +174,19 @@ async function runTrigger(message, { save, targets = null }) {
     const trigger = data.trigger;
     const map = new Map();
     const changes = [];
+    // (Every save first: one not rolled — a closed dialog — stops the card with nothing applied. Suite review 12-20.)
+    const degrees = new Map();
+    for (const token of tokens) {
+        let degree = "failure";
+        if (save && trigger.save) {
+            const statistic = token.actor.saves?.[trigger.save.statistic] ?? token.actor.getStatistic?.(trigger.save.statistic);
+            const dc = (classDC(holder) ?? 10) + Number(trigger.save.adjustment ?? 0);
+            const roll = await statistic?.roll({ dc: { value: dc }, origin: holder, extraRollOptions: ["item:trait:impulse"], createMessage: true, skipDialog: true });
+            degree = degreeKey(roll?.degreeOfSuccess);
+            if (!degree) throw new Error(`${token.name}'s save wasn't rolled; nothing was applied`);
+        }
+        degrees.set(token, degree);
+    }
     let damageJSON = null;
     if (trigger.damage) {
         const DamageRoll = DamageRollClass();
@@ -183,13 +196,7 @@ async function runTrigger(message, { save, targets = null }) {
     }
     for (const token of tokens) {
         map.set(token.id, { actor: token.actor, token });
-        let degree = "failure";
-        if (save && trigger.save) {
-            const statistic = token.actor.saves?.[trigger.save.statistic] ?? token.actor.getStatistic?.(trigger.save.statistic);
-            const dc = (classDC(holder) ?? 10) + Number(trigger.save.adjustment ?? 0);
-            const roll = await statistic?.roll({ dc: { value: dc }, origin: holder, extraRollOptions: ["item:trait:impulse"], createMessage: true, skipDialog: true });
-            degree = degreeKey(roll?.degreeOfSuccess) ?? "failure";
-        }
+        const degree = degrees.get(token);
         const list = resolveAuraTrigger(trigger, { id: token.id }, degree).map(change => change.op === "damage" && !change.components ? change : change.op === "damage" ? { ...change, components: undefined, roll: "shared" } : change);
         if (trigger.effect) list.push({ op: "effect", target: token.id, effect: { ...trigger.effect, flags: { trigger: effect?.id ?? null } } });
         // (Conditions from a stance's save — Drifting Pollen — are linked to the stance so a creature "doesn't attempt a new save if already affected".)
