@@ -190,8 +190,8 @@ function iwrApplies(entry, statements) {
 /**
  * The damage after Extract Element, or null for PF2e's own handling — no applicable resistance and no immunity to the damage type, or a roll
  * without typed instances, or with persistent ones. Per instance: applicable resistances are ignored, an immunity to its damage type becomes
- * resistance equal to the creature's level, other immunities stand. Weaknesses as PF2e's applyIWR: each applicable apply-once weakness added
- * once for the roll, and per damaged instance the highest applicable ordinary weakness.
+ * resistance equal to the creature's level, other immunities stand. Weaknesses (Cole, 2026-12-20): only the highest weakness that applies to
+ * any damaged instance, added once for the roll.
  */
 export function extractedDamage(actor, roll, rollOptions = []) {
     const instances = roll?.instances;
@@ -208,21 +208,20 @@ export function extractedDamage(actor, roll, rollOptions = []) {
     if (!rows.some(row => row.typeImmunity || row.resisted.length)) return null;
     const notes = [];
     const weaknesses = list("weaknesses");
-    const once = weaknesses.filter(entry => entry.applyOnce && rows.some(row => iwrApplies(entry, row.statements)));
-    const ordinary = weaknesses.filter(entry => !once.includes(entry));
+    const damaged = [];
     let total = 0;
     for (const row of rows) {
         let amount = row.amount;
         if (row.otherImmunity) { notes.push(`immune to ${row.type} (${row.otherImmunity.type}) — 0`); continue; }
         if (row.typeImmunity) { const after = Math.max(0, amount - level); notes.push(`immunity to ${row.type} becomes resistance ${level} (${amount} → ${after})`); amount = after; }
         else if (row.resisted.length) notes.push(`resistance ${row.resisted.map(entry => `${entry.type} ${entry.value}`).join(", ")} to ${row.type} ignored`);
-        if (amount > 0) {
-            const weak = ordinary.filter(entry => iwrApplies(entry, row.statements)).reduce((best, entry) => !best || Number(entry.value ?? 0) > Number(best.value ?? 0) ? entry : best, null);
-            if (weak) { amount += Number(weak.value ?? 0); notes.push(`weakness ${weak.type} ${weak.value} applies to ${row.type}`); }
-        }
+        if (amount > 0) damaged.push(row);
         total += amount;
     }
-    for (const entry of once) { total += Number(entry.value ?? 0); notes.push(`weakness ${entry.type} ${entry.value} applies once`); }
+    // (Cole, 2026-12-20: "use only the highest weakness" — one weakness for the whole roll, the highest of those that apply to a damaged instance.)
+    const weak = weaknesses.filter(entry => damaged.some(row => iwrApplies(entry, row.statements)))
+        .reduce((best, entry) => !best || Number(entry.value ?? 0) > Number(best.value ?? 0) ? entry : best, null);
+    if (weak) { total += Number(weak.value ?? 0); notes.push(`weakness ${weak.type} ${weak.value} applies (the highest)`); }
     return { total, notes };
 }
 

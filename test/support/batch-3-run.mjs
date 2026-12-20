@@ -191,7 +191,7 @@ const wheelTargets = () => { const ally = person(`Ally ${n}`), foe = person(`Foe
     };
     out["extract:area resisted+weak"] = await tremor("mixed", a => { extracted(a); a.attributes = { resistances: [{ type: "bludgeoning", value: 5 }], weaknesses: [{ type: "area-damage", value: 5 }], immunities: [] }; });
     out["extract:weakness exception"] = await tremor("except", a => { extracted(a); a.attributes = { resistances: [{ type: "physical", value: 5 }], weaknesses: [{ type: "bludgeoning", value: 4, exceptions: ["area-damage"] }], immunities: [] }; });
-    // (A wood impulse: bludgeoning resistance ignored; bludgeoning weakness per instance, wood weakness (apply-once) once — in either order.)
+    // (A wood impulse: bludgeoning resistance ignored; only the highest weakness (wood 5 over bludgeoning 3), once for the roll — in either order.)
     const wood = async (label, json) => {
         const t = person(`Extract ${label}`);
         extracted(t.actor);

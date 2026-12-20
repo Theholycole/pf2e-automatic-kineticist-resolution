@@ -35,7 +35,7 @@ t("Usurp the Lunar Reins: four options; two different ones in the printed order;
 });
 
 t("Extract Element: only this kineticist's live matter changes the damage — resistance ignored, immunity a resistance of its level, weaknesses kept, the GM told", () => {
-    assert.deepEqual(out["extract:resisted"], { total: 13, skipIWR: true, notes: ["Extract Element — Extract resisted: resistance fire 5 to fire ignored; weakness fire 3 applies to fire. 13 damage."] });
+    assert.deepEqual(out["extract:resisted"], { total: 13, skipIWR: true, notes: ["Extract Element — Extract resisted: resistance fire 5 to fire ignored; weakness fire 3 applies (the highest). 13 damage."] });
     assert.deepEqual(out["extract:immune"], { total: 8, skipIWR: true, notes: ["Extract Element — Extract immune: immunity to fire becomes resistance 12 (20 → 8). 8 damage."] });
     assert.deepEqual(out["extract:other kineticist"], { total: 10, skipIWR: false, notes: [] });
     assert.deepEqual(out["extract:none"], { total: 10, skipIWR: false, notes: [] });
@@ -46,8 +46,8 @@ t("Extract Element: an expired Effect changes nothing; with no resistance or imm
     assert.deepEqual(out["extract:area weakness only"], { total: 10, skipIWR: false, notes: [] });
     assert.deepEqual(out["extract:area resisted+weak"], { total: 15, skipIWR: true });
     assert.deepEqual(out["extract:weakness exception"], { total: 10, skipIWR: true });
-    // (Apply-once weaknesses as PF2e: added once for the roll, apart from each instance's highest ordinary weakness, whatever the order.)
-    assert.deepEqual(out["extract:wood once"], [18, 28, 28]);
+    // (Cole, 2026-12-20: only the highest weakness, once for the roll — wood 5 over bludgeoning 3, whatever the instances or their order.)
+    assert.deepEqual(out["extract:wood once"], [15, 25, 25]);
 });
 
 t("Pacifying Infusion: two impulses opened together — one is nonlethal; other infusions kept; a refused removal grants nothing and leaves it for exactly one later impulse", () => {
