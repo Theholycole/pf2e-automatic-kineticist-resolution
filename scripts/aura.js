@@ -86,7 +86,7 @@ export async function onCreateItem(item) {
 
 /** A token's place: where it is, or where it was (a move's start, from preUpdateToken). */
 function footprint(token, at = null) {
-    return { x: at?.x ?? token.x, y: at?.y ?? token.y, elevation: Number(at?.elevation ?? token.elevation ?? 0), width: token.width, height: token.height, parent: token.parent };
+    return { x: at?.x ?? token.x, y: at?.y ?? token.y, elevation: Number(at?.elevation ?? token.elevation ?? 0), level: at && "level" in at ? at.level : token.level ?? null, width: token.width, height: token.height, parent: token.parent };
 }
 
 /** The kineticists on a scene (the event's, never the one being viewed) with a stance that has aura triggers (cheap: their Effects' flags). */
@@ -129,13 +129,13 @@ export async function onTurnChange(combat, changes) {
  * token's own scene, level and elevation counted — a holder that moved doesn't leave stale membership behind.
  */
 export async function onTokenMove(tokenDocument, changes, options = {}) {
-    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes) || options?.[MODULE_ID]?.forcedMovement) return;
+    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes || "level" in changes) || options?.[MODULE_ID]?.forcedMovement) return;
     const holders = triggerHolders(tokenDocument.parent);
     if (!holders.length) return;
     const from = options?.[MODULE_ID]?.from ?? null;
     if (!from) return;
     // (The destination from the changes: an animated move's document can still hold the old position.)
-    const to = footprint(tokenDocument, { x: changes.x ?? tokenDocument.x, y: changes.y ?? tokenDocument.y, elevation: changes.elevation ?? tokenDocument.elevation });
+    const to = footprint(tokenDocument, { x: changes.x ?? tokenDocument.x, y: changes.y ?? tokenDocument.y, elevation: changes.elevation ?? tokenDocument.elevation, level: "level" in changes ? changes.level : tokenDocument.level ?? null });
     const start = footprint(tokenDocument, from);
     const action = String(changes.movementAction ?? tokenDocument.movementAction ?? "").toLowerCase();
     for (const holder of holders) {

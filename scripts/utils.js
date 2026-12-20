@@ -110,14 +110,24 @@ export function auraContains(holderToken, place) {
     const holder = holderToken?.document ?? holderToken;
     if (!holder || !place) return false;
     if (place.parent && holder.parent && place.parent.id !== holder.parent.id) return false;
+    // (Scene Levels: a token on another Level isn't in the aura, however close.)
+    const level = holder.level ?? null, other = place.level ?? null;
+    if (level != null && other != null && level !== other) return false;
     const actor = holder.actor;
     const radius = Number(actor?.flags?.system?.kineticist?.auraRadius ?? actor?.auras?.get?.("kinetic-aura")?.radius ?? 10);
-    const flat = distanceBetween({ x: holder.x, y: holder.y, width: holder.width, height: holder.height }, place);
-    if (flat == null) return false;
-    const rise = Math.abs(Number(place.elevation ?? 0) - Number(holder.elevation ?? 0));
-    const step = Number(holder.parent?.grid?.distance ?? canvas?.grid?.distance ?? 5) || 5;
-    const a = Math.round(flat / step), b = Math.round(rise / step);
-    return (Math.max(a, b) + Math.floor(Math.min(a, b) / 2)) * step <= radius;
+    // (From the holder's nearest square to the creature's nearest square, on the scene's grid; height counted the same way.)
+    const grid = holder.parent?.grid ?? canvas?.grid;
+    const size = Number(grid?.size ?? canvas?.grid?.size ?? 100) || 100;
+    const step = Number(grid?.distance ?? canvas?.grid?.distance ?? 5) || 5;
+    const span = t => { const x = Math.round(Number(t.x) / size), y = Math.round(Number(t.y) / size); return { x0: x, x1: x + Math.max(1, Math.round(Number(t.width ?? 1))) - 1, y0: y, y1: y + Math.max(1, Math.round(Number(t.height ?? 1))) - 1 }; };
+    const h = span(holder), o = span(place);
+    const gap = (a0, a1, b0, b1) => Math.max(0, b0 - a1, a0 - b1);
+    const dx = gap(h.x0, h.x1, o.x0, o.x1), dy = gap(h.y0, h.y1, o.y0, o.y1);
+    const dz = Math.round(Math.abs(Number(place.elevation ?? 0) - Number(holder.elevation ?? 0)) / step);
+    // (Squares apart, not counting the holder's own: every second diagonal counts double — the 5-10 rule, in three axes.)
+    const [a1, b1, c1] = [dx, dy, dz].sort((p, q) => q - p);
+    const squares = a1 + Math.floor((b1 + c1) / 2);
+    return squares * step <= radius;
 }
 
 /** Is a token within an actor's kinetic aura (the Aura rule's radius, from the aura's centre)? */

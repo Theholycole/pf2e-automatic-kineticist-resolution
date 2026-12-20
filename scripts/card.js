@@ -187,10 +187,18 @@ function rageTrait(actor, plan) {
     return raging && (plan.kineticist?.elements ?? []).some(element => options.has(`elemental-instinct:${element}`));
 }
 
+/** The started encounter the kineticist is in (not the one the GM is viewing): null outside one. */
+function encounterOf(actor) {
+    const combats = [...(game.combats?.contents ?? game.combats ?? [])];
+    if (game.combat && !combats.includes(game.combat)) combats.push(game.combat);
+    return combats.find(combat => combat?.started && [...(combat.combatants ?? [])].some(c => (c.actor?.id ?? c.token?.actor?.id ?? c.actorId) === actor?.id)) ?? null;
+}
+
 function junctionUsed(actor) {
-    // ("You can gain only one impulse junction per round": rounds exist in an encounter; outside one there's no limit to track.)
-    if (!game.combat?.started) return false;
-    const key = roundKey(game.combat, game.time.worldTime);
+    // ("You can gain only one impulse junction per round": rounds exist in the kineticist's encounter; outside one there's no limit to track.)
+    const combat = encounterOf(actor);
+    if (!combat) return false;
+    const key = roundKey(combat, game.time.worldTime);
     return actor?.flags?.[MODULE_ID]?.junctionGrant?.round === key || actor?.flags?.[MODULE_ID]?.junctionRound === key;
 }
 
@@ -199,8 +207,9 @@ function junctionUsed(actor) {
  * another card already gained it this round. Outside an encounter there's no round to limit.
  */
 async function reserveJunction(actor, state) {
-    if (!game.combat?.started) return { granted: true };
-    const round = roundKey(game.combat, game.time.worldTime);
+    const combat = encounterOf(actor);
+    if (!combat) return { granted: true };
+    const round = roundKey(combat, game.time.worldTime);
     return inCardTurn(`junction:${actor.uuid}`, async () => {
         const grant = actor.flags?.[MODULE_ID]?.junctionGrant;
         if ((grant?.round === round && grant.card !== state.id) || (!grant && actor.flags?.[MODULE_ID]?.junctionRound === round)) return { granted: false, why: "another impulse already gained this round's impulse junction" };
@@ -253,7 +262,7 @@ const OWNER_PATCH = new Set(["mode", "damage", "healing", "healingVariant", "are
 const OWNER_ANSWERS = new Set(["element", "actions", "blastMode", "damageType", "casterChoice"]);
 const ROLL_PATCH = new Set(["degree", "total", "natural"]);
 // (Once applied, only these go on: a spell resolved, creations staged and confirmed.)
-const AFTER_APPLY = new Set(["spell", "stageCreations", "placeCreations"]);
+const AFTER_APPLY = new Set(["spell", "spellSettle", "stageCreations", "placeCreations"]);
 
 function refusal(op, payload, userId, card) {
     const user = userOf(userId);
@@ -285,7 +294,7 @@ function refusal(op, payload, userId, card) {
             const attack = Boolean(state.plan.resolution.attack || (state.plan.resolution.blast && !state.plan.resolution.blast.native));
             return (attack ? owner : owns(fromUuidSync(row.actorUuid), user)) ? null : "only its owner can roll that";
         }
-        case "apply": case "reconcile": case "placeCreations": return "the GM applies";
+        case "apply": case "reconcile": case "placeCreations": case "spellSettle": return "the GM applies";
         default: return owner ? null : "only the kineticist's owner can do that";
     }
 }
@@ -491,13 +500,26 @@ const OPS = {
         const item = await fromUuid(state.itemUuid).catch(() => null);
         const rows = card.rows().filter(row => !row.excluded);
         const { map: targets } = await documentsFor(rows);
+        // (Reserved first, and the reservation checked: a card that couldn't record it casts nothing.)
+        state.spellOutcome = "dispatching";
+        if (!(await card.save())) return { status: "failed", reason: "the card couldn't record the attempt; nothing was cast" };
         const result = await resolveSpellEquivalent(actor, state.plan, { sourceActor: actor, item, plan: state.plan, instanceId: state.id, targets, rows, shapeMessageId: spellLikeView(message) ? message.id : null }, state);
-        if (!result) return { status: "refused", reason: "it has no spell" };
+        if (!result) { state.spellOutcome = null; await card.save(); return { status: "refused", reason: "it has no spell" }; }
         state.spellOutcome = result.outcome;
         state.spellResolved = RESOLVED.has(result.outcome);
         state.spellLog = result.line;
-        if (!(await card.save())) notifyError(state.itemName, new Error(`the spell's outcome (${result.outcome}) couldn't be recorded on the card`));
+        // (Not recorded: the stored card still says "dispatching", and the GM settles it — never cast again on its own.)
+        if (!(await card.save())) { notifyError(state.itemName, new Error(`the spell went out (${result.outcome}) but the card couldn't record it; the GM settles it on the card`)); return { status: "reconcile", outcome: result.outcome, log: [result.line] }; }
         return { status: result.outcome, log: [result.line] };
+    },
+    /** The GM settles a spell whose outcome wasn't recorded: it went through ("done") or it can be cast again ("again"). */
+    async spellSettle({ choice }, userId, card) {
+        const { state } = card;
+        if (state.spellOutcome !== "dispatching") return { status: "refused", reason: "nothing to settle" };
+        if (choice === "done") Object.assign(state, { spellOutcome: "applied", spellResolved: true, spellLog: `${state.spellLog ?? ""} (settled by the GM: it went through)`.trim() });
+        else if (choice === "again") Object.assign(state, { spellOutcome: "cancelled", spellResolved: false });
+        else return { status: "refused", reason: "choose done or again" };
+        return { status: (await card.save()) ? "settled" : "failed" };
     },
     async cancel(payload, userId, card) {
         card.state.status = "cancelled";
@@ -541,6 +563,7 @@ function spellRefusal(state, message) {
     if (!["open", "applied"].includes(state.status)) return "the card is being applied";
     if (state.disrupted) return "the impulse was lost to the stupefied flat check";
     if (state.countsAs === "spell" && spellLost(message)) return `the impulse was lost (${spellLost(message)?.reason ?? "countered"})`;
+    if (state.spellOutcome === "dispatching") return "its last attempt wasn't recorded — the GM settles it on the card first";
     if (RESOLVED.has(state.spellOutcome) || (state.spellOutcome === undefined && state.spellResolved)) return "the spell was already resolved";
     return null;
 }
@@ -994,7 +1017,7 @@ function cardHTML(message, state) {
     // (Creations: the owner stages their points on the card's scene; they're made when the GM applies, or confirms after.)
     const staging = owner && !state.creationsPlaced && ["open", "applied"].includes(state.status);
     if (r.creations?.length) parts.push(`<p>Creations: ${r.creations.map(entry => escapeHTML(creationText(entry))).join("; ")} ${state.creationsPlaced ? "✓ placed" : `${state.stagedCreations?.length ? `(${state.stagedCreations.length} staged) ` : ""}${staging ? `<button type="button" data-kin="place-creations">${state.stagedCreations?.length ? "Place again" : "Place creations"}</button>` : ""}${gm && state.status === "applied" && state.stagedCreations?.length ? ` <button type="button" data-kin="confirm-creations">Make the staged creations (GM)</button>` : ""}`}</p>`);
-    if (r.spell) parts.push(`<p>Has the effects of <strong>${escapeHTML(r.spell.name)}</strong> (rank ${r.spell.rank}, class DC ${escapeHTML(state.dc)})${r.spell.adjustments?.length ? `: ${r.spell.adjustments.map(escapeHTML).join(" ")}` : ""}. ${owner && !spellRefusal(state, message) ? `<button type="button" data-kin="resolve-spell">${state.spellOutcome ? "Resolve the spell again" : "Resolve the spell"}</button>` : ""}${state.spellLog ? ` <em>${escapeHTML(state.spellLog)}</em>` : ""}</p>`);
+    if (r.spell) parts.push(`<p>Has the effects of <strong>${escapeHTML(r.spell.name)}</strong> (rank ${r.spell.rank}, class DC ${escapeHTML(state.dc)})${r.spell.adjustments?.length ? `: ${r.spell.adjustments.map(escapeHTML).join(" ")}` : ""}. ${owner && !spellRefusal(state, message) ? `<button type="button" data-kin="resolve-spell">${state.spellOutcome ? "Resolve the spell again" : "Resolve the spell"}</button>` : ""}${state.spellLog ? ` <em>${escapeHTML(state.spellLog)}</em>` : ""}${state.spellOutcome === "dispatching" ? ` <span class="gm">${gm ? `The spell's last attempt wasn't recorded. <button type="button" data-kin="spell-settle" data-choice="done">It went through</button> <button type="button" data-kin="spell-settle" data-choice="again">It didn't: allow again</button>` : "Waiting for the GM to settle the spell."}</span>` : ""}</p>`);
     if (r.counteract) parts.push(`<p>Counteract: modifier class DC − 10 (${(state.dc ?? 10) - 10}), rank ${r.counteract.rank}${r.counteract.selfOnlyUnless ? " — protects only you unless a critical success" : ""}. ${owner && !locked ? `<button type="button" data-kin="counteract">Roll counteract</button>` : ""}${state.counteract ? ` → <strong>${escapeHTML(state.counteract.text)}</strong>` : ""}</p>`);
     if (r.summon) parts.push(`<p>Summon: a common elemental of level ${r.summon.maxLevel} or lower${r.summon.replacesFamiliar ? ", in your familiar's space (the familiar disappears)" : ""}. ${owner && !locked && !state.summoned ? `<button type="button" data-kin="summon">Choose and summon</button>` : state.summoned ? `✓ ${escapeHTML(state.summoned)}` : ""}</p>`);
     if (r.armor) parts.push(`<p>Armor: AC +${r.armor.acBonus}, Dex cap +${r.armor.dexCap}, check penalty ${r.armor.checkPenalty}, Speed penalty ${r.armor.speedPenalty} ft, Str ${r.armor.strength}, ${escapeHTML(r.armor.group ?? "")}${r.armor.shield ? `; ${escapeHTML(r.armor.shield.base)} in a free hand` : ""}.</p>`);
@@ -1119,6 +1142,7 @@ function bindCard(message, element, state) {
     handle('[data-kin="use-region"]', () => useLatestRegion(message, state));
     handle('[data-kin="place-creations"]', () => placeCreations(message, state));
     handle('[data-kin="resolve-spell"]', () => requestOp("spell", { messageId: message.id }));
+    handle('[data-kin="spell-settle"]', node => requestOp("spellSettle", { messageId: message.id, choice: node.dataset.choice }));
     handle('[data-kin="counteract"]', () => rollCounteract(message, state));
     handle('[data-kin="summon"]', () => import("./creations.js").then(module => module.summonElemental(message, state)));
     handle('[data-kin="apply"]', () => requestOp("apply", { messageId: message.id }));

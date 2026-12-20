@@ -19,8 +19,8 @@ const inRegion = (region, point) => { try { return Boolean(region.testPoint(poin
 
 /** Remember where a token was (preUpdateToken), so the move's squares can be counted. */
 export function onPreUpdateToken(token, changes, options) {
-    if (!("x" in changes || "y" in changes || "elevation" in changes)) return;
-    options[MODULE_ID] = { ...(options[MODULE_ID] ?? {}), from: { x: token.x, y: token.y, elevation: token.elevation ?? 0 } };
+    if (!("x" in changes || "y" in changes || "elevation" in changes || "level" in changes)) return;
+    options[MODULE_ID] = { ...(options[MODULE_ID] ?? {}), from: { x: token.x, y: token.y, elevation: token.elevation ?? 0, level: token.level ?? null } };
 }
 
 export async function onTokenMoved(token, changes, options) {

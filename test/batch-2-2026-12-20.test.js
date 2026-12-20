@@ -43,3 +43,17 @@ t("Drifting Pollen: occupants at activation; no new save while affected; again a
 t("the aura's end takes impulse stances only, never another class's stance; a cancelled card ends nothing", () => {
     assert.deepEqual(out["overflow:dependents"], { voluntary: ["nimbus", "sleet"], overflowPending: true, afterCancel: ["Unused Kin-aura", "nimbus", "sleet", "mountain"], applied: "applied", overflow: ["nimbus", "sleet"], left: ["mountain"] });
 });
+
+t("Astra's hold on b84b6c5: the spell's attempt reserved before dispatch; an unrecorded outcome waits for the GM, never cast again on its own", () => {
+    assert.deepEqual(out["hold:spell preflight veto"], { statuses: ["failed", "applied"], calls: 1, outcome: "applied" });
+    assert.deepEqual(out["hold:spell final veto done"], { statuses: ["reconcile", "refused", "refused"], stored: "dispatching", byPlayer: "refused", gmButtons: 2, settled: "settled", calls: 1, outcome: "applied", resolved: true });
+    assert.deepEqual(out["hold:spell final veto again"], { statuses: ["reconcile", "refused", "applied"], stored: "dispatching", byPlayer: "refused", gmButtons: 2, settled: "settled", calls: 2, outcome: "applied", resolved: true });
+});
+
+t("junctions follow the kineticist's own encounter, whatever the GM views; its next round gains one again", () => {
+    for (const view of ["other", "none"]) assert.deepEqual(out[`hold:junction viewing ${view}`], { sameRound: 1, grantAfter: "src:2", nextRoundOffers: 1, total: 2 });
+});
+
+t("the aura: Scene Levels on moves, Level changes, turns and activation; nearest squares of large creatures and holders", () => {
+    assert.deepEqual(out["hold:aura levels and squares"], { otherLevelAdjacent: 0, levelDownSameSpot: 1, levelUpSameSpot: 0, largeNearestWithin: 1, largeLeaves: 0, largeFromLeft: 1, largeHolder: 1, turnOtherLevel: 0, turnSameLevel: 1, activation: ["Level Pollen Same"] });
+});

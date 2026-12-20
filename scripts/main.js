@@ -132,7 +132,7 @@ Hooks.on("updateCombat", (combat, changes) => {
 });
 Hooks.on("preUpdateToken", (token, changes, options) => triggers.onPreUpdateToken(token, changes, options));
 Hooks.on("updateToken", (token, changes, options) => {
-    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes)) return;
+    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes || "level" in changes)) return;
     void triggers.onTokenMoved(token, changes, options).catch(error => notifyError("A lingering area", error));
     if (game.settings.get(MODULE_ID, "auraTriggers")) void aura.onTokenMove(token, changes, options).catch(error => notifyError("Aura triggers", error));
 });

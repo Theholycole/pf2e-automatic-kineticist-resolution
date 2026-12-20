@@ -121,7 +121,7 @@ const { castElementalSpell } = await import(new URL("scripts/items.js", root));
 // Standards 6: one impulse junction per round across cards, reserved when a card settles.
 {
     actor.getRollOptions = () => ["junction:earth:impulse", "junction:wood:impulse", "junction:metal:impulse"];
-    game.combat = { started: true, id: "c1", round: 1, scene, combatants: [] };
+    game.combat = { started: true, id: "c1", round: 1, scene, combatants: [{ token: caster }] };
     const settle = async (name, accept) => { const m = await open(name, []); if (accept) await as(player, m, "update", { patch: { junctions: { accepted: accept } } }); return m; };
     const earth = () => actor.itemTypes.effect.filter(e => /Earth Impulse Junction/.test(e.name ?? "")).length;
     actor.itemTypes.effect = []; actor.flags[ID] = {};
@@ -167,7 +167,7 @@ const holderOf = (name, stance, { parent = scene, x = 0, y = 0 } = {}) => {
 };
 const prompts = () => [...messages.values()].filter(m => m.flags?.[ID]?.trigger);
 const move = async (token, to, extra = {}) => {
-    const from = { x: token.x, y: token.y, elevation: token.elevation };
+    const from = { x: token.x, y: token.y, elevation: token.elevation, level: token.level ?? null };
     const changes = { ...to };
     Object.assign(token, to);
     const before = prompts().length;
@@ -274,10 +274,101 @@ const move = async (token, to, extra = {}) => {
     const pending = Boolean(flag(cancelled).overflow?.pending);
     await op(cancelled, "cancel");
     const afterCancel = actor.itemTypes.effect.map(e => e.id);
-    game.combat = { started: true, id: "c3", round: 1, scene, combatants: [] };
+    game.combat = { started: true, id: "c3", round: 1, scene, combatants: [{ token: caster }] };
     const used = await op(await open("Tremor", []), "apply");
     game.combat = null;
     out["overflow:dependents"] = { voluntary: voluntary.a.deleted, overflowPending: pending, afterCancel, applied: used.status, overflow: actor.deleted, left: actor.itemTypes.effect.map(e => e.id).filter(id => !/^i\d+$/.test(id)) };
+}
+
+// Astra's hold on b84b6c5: the spell's attempt reserved before dispatch, an unrecorded outcome settled by the GM; the kineticist's own encounter
+// for junctions; Scene Levels and nearest squares for the aura.
+{
+    const results = [];
+    const api = { calls: 0, diagnose: async () => ({ route: "effect", plan: null }), execute: async () => (api.calls++, results.shift() ?? { status: "applied" }) };
+    game.modules.set("pf2e-automatic-resolution", { active: true, api });
+    const press = async m => (await op(m, "spell")).status;
+    const pre = await open("Timber Sentinel", []);
+    let w = 0; messages.get(pre.id).veto = () => ++w === 1;
+    const p1 = await press(pre); messages.get(pre.id).veto = null;
+    const p2 = await press(pre);
+    out["hold:spell preflight veto"] = { statuses: [p1, p2], calls: api.calls, outcome: flag(pre).spellOutcome };
+    for (const choice of ["done", "again"]) {
+        api.calls = 0;
+        const m = await open("Timber Sentinel", []);
+        let v = 0; messages.get(m.id).veto = () => ++v === 2;
+        const f1 = await press(m); messages.get(m.id).veto = null;
+        const stored = flag(m).spellOutcome;
+        const f2 = await press(m);
+        const byPlayer = (await as(player, m, "spellSettle", { choice })).status;
+        const gmButtons = (html(m, gm).match(/data-kin="spell-settle"/g) ?? []).length;
+        const settled = (await op(m, "spellSettle", { choice })).status;
+        const f3 = await press(m);
+        out[`hold:spell final veto ${choice}`] = { statuses: [f1, f2, f3], stored, byPlayer, gmButtons, settled, calls: api.calls, outcome: flag(m).spellOutcome, resolved: flag(m).spellResolved };
+    }
+    game.modules.delete("pf2e-automatic-resolution");
+
+    actor.getRollOptions = () => ["junction:earth:impulse"];
+    const earth = () => actor.itemTypes.effect.filter(e => /Earth Impulse Junction/.test(e.name ?? "")).length;
+    const source = { started: true, id: "src", round: 1, scene, combatants: [{ token: caster }] };
+    const unrelated = { started: true, id: "other", round: 1, scene: elsewhere, combatants: [] };
+    const settle = async () => { const m = await open("Tremor", []); await as(player, m, "update", { patch: { junctions: { accepted: ["earth"] } } }); return m; };
+    for (const view of ["other", "none"]) {
+        actor.flags[ID] = {}; actor.itemTypes.effect = [];
+        game.combats = [source, unrelated]; game.combat = source;
+        const q = await settle(), w2 = await settle();
+        await op(q, "apply");
+        game.combat = view === "other" ? unrelated : null;
+        await op(w2, "apply");
+        const sameRound = earth();
+        source.round = 2;
+        const r = await settle();
+        const offers = flag(r).junctions.offers.length;
+        await op(r, "apply");
+        out[`hold:junction viewing ${view}`] = { sameRound, grantAfter: actor.flags[ID].junctionGrant?.round, nextRoundOffers: offers, total: earth() };
+        source.round = 1;
+    }
+    game.combats = []; game.combat = null;
+    actor.getRollOptions = () => [];
+
+    const { token: kin } = holderOf("Level Kin", "Thermal Nimbus", { x: 0, y: 12000 });
+    kin.level = "ground";
+    const m = person("Level Walker"); Object.assign(m, { x: 1000, y: 12000, level: "upper" });
+    const r = {};
+    r.otherLevelAdjacent = await move(m, { x: 100, y: 12000 });
+    r.levelDownSameSpot = await move(m, { level: "ground" });
+    r.levelUpSameSpot = await move(m, { level: "upper" });
+    await move(m, { x: 1000, y: 12000, level: "ground" });
+    Object.assign(m, { width: 3, height: 3 });
+    r.largeNearestWithin = await move(m, { x: 200, y: 12000 });
+    r.largeLeaves = await move(m, { x: 400, y: 12000 });
+    r.largeFromLeft = (await move(m, { x: -1000, y: 12000 })) + (await move(m, { x: -300, y: 12000 }));
+    Object.assign(m, { width: 1, height: 1 });
+    // (A large holder: measured from its nearest square too.)
+    Object.assign(kin, { width: 2, height: 2 });
+    await move(m, { x: 1000, y: 12000 });
+    r.largeHolder = await move(m, { x: 300, y: 12000 });
+    Object.assign(kin, { width: 1, height: 1 });
+    await move(m, { x: 1000, y: 12000 });
+    // (Turns: a creature on another Level, in range, doesn't start its turn in the aura.)
+    Object.assign(m, { x: 100, y: 12000, level: "upper" });
+    const b = prompts().length;
+    await aura.onTurnChange({ scene, combatant: { token: m, actor: m.actor }, previous: null, round: 1 }, { turn: 1 });
+    r.turnOtherLevel = prompts().length - b;
+    m.level = "ground";
+    const b2 = prompts().length;
+    await aura.onTurnChange({ scene, combatant: { token: m, actor: m.actor }, previous: null, round: 1 }, { turn: 1 });
+    r.turnSameLevel = prompts().length - b2;
+    // (Activation: Drifting Pollen begun with one creature beside it on its Level and one beside it on another.)
+    globalThis.game.settings = { get: (mod, key) => key === "auraTriggers" };
+    const { token: pk, effect: pe } = holderOf("Level Pollen Kin", "Drifting Pollen", { x: 0, y: 15000 });
+    pk.level = "ground";
+    const same = person("Level Pollen Same"); Object.assign(same, { x: 100, y: 15000, level: "ground" });
+    const above = person("Level Pollen Above"); Object.assign(above, { x: 0, y: 15100, level: "upper" });
+    const b3 = prompts().length;
+    await aura.onCreateItem(pe);
+    r.activation = prompts().slice(b3).map(msg => fromUuidSync(msg.flags[ID].trigger.targetTokenUuid)?.name);
+    globalThis.game.settings = { get: () => false };
+    out["hold:aura levels and squares"] = r;
 }
 
 console.log(JSON.stringify(out));
