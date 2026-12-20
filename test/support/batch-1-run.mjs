@@ -353,4 +353,36 @@ for (const mode of ["normal", "immune", "excluded", "empty", "self", "immune bef
     out["recheck:injury"] = { first: i1.status, mid: hurt, second: i2.status, hp: t.actor.hp, immunities: t.actor.itemTypes.effect.filter(e => e.flags?.[ID]?.immunity).length };
 }
 
+// Astra's second recheck: a hidden occupant whose ledger write landed while the card's didn't counts for nothing — retried with another area
+// or the same one (once); staging is locked once making creations has begun.
+{
+    const mkRegion = id => { const r = put({ id, uuid: `Scene.scene.Region.${id}`, parent: scene, flags: {}, shapes: [{ x: 1, y: 2 }], testPoint: () => false }); onRegionCreated(r, {}, "gm"); globalThis[Symbol.for(`${ID}.regionsMade`)].get(r.uuid).at = Date.now() + 5; return r; };
+    for (const mode of ["alternative", "same"]) {
+        const a = person(`${mode} HiddenA`); a.hidden = true;
+        const m = await open("Scorching Column", [a]);
+        const inside = person(`${mode} Inside`); inside.hidden = true;
+        const first = mkRegion(`${mode}-first`);
+        let w = 0;
+        messages.get(m.id).veto = () => ++w === 1;
+        const r1 = await op(m, "useRegion", { regionUuid: first.uuid, tokenUuids: [inside.uuid] });
+        messages.get(m.id).veto = null;
+        const counted = () => { const s = flag(m); const raw = messages.get(s.ledgerId).flags[ID].ledger.targets; return raw.filter(row => s.secretIds.includes(row.id)).map(row => row.name); };
+        const afterFail = counted();
+        const r2 = mode === "same" ? await op(m, "useRegion", { regionUuid: first.uuid, tokenUuids: [inside.uuid] }) : await op(m, "useRegion", { regionUuid: mkRegion(`${mode}-alt`).uuid, tokenUuids: [person(`${mode} Other`).uuid] });
+        out[`recheck2:${mode}`] = { first: r1.status, afterFail, second: r2.status, counted: counted(), public: flag(m).targets.map(row => row.name) };
+    }
+    scene.made = []; scene.regions = [];
+    const placements = [{ entry: { name: "Hedge", length: 10, width: 5, difficult: true }, kind: "region", point: { x: 0, y: 0 } }];
+    const c = await open("Crawling Fire", []);
+    await op(c, "apply");
+    await as(player, c, "stageCreations", { placements, sceneId: "scene" });
+    let writes = 0;
+    messages.get(c.id).veto = () => ++writes === 2;
+    const p1 = await op(c, "placeCreations");
+    messages.get(c.id).veto = null;
+    const restage = await as(player, c, "stageCreations", { placements: [{ ...placements[0], point: { x: 900, y: 0 } }], sceneId: "scene" });
+    const p2 = await op(c, "placeCreations");
+    out["recheck2:restage"] = { first: p1.status, restage: restage.status, second: p2.status, made: scene.made.length, staged: flag(c).stagedCreations[0].point.x, real: scene.regions.at(-1)?.shapes?.[0]?.x };
+}
+
 console.log(JSON.stringify(out));

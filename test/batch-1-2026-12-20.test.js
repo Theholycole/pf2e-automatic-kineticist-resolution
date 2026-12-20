@@ -82,3 +82,9 @@ t("Astra's recheck on e36a3dc: area and occupants in one write; creations found 
     assert.deepEqual(out["recheck:record"], { first: "failed", second: "placed", onCardScene: 1, elsewhere: 0, placed: true });
     assert.deepEqual(out["recheck:injury"], { first: "reconcile", mid: { hp: 49, effects: 0 }, second: "applied", hp: 55, immunities: 1 });
 });
+
+t("Astra's second recheck: a hidden row from a write that half-landed counts for nothing; staging locks once making creations begins", () => {
+    assert.deepEqual(out["recheck2:alternative"], { first: "failed", afterFail: ["alternative HiddenA"], second: "updated", counted: ["alternative HiddenA"], public: ["alternative Other"] });
+    assert.deepEqual(out["recheck2:same"], { first: "failed", afterFail: ["same HiddenA"], second: "updated", counted: ["same HiddenA", "same Inside"], public: [] });
+    assert.deepEqual(out["recheck2:restage"], { first: "failed", restage: "locked", second: "placed", made: 1, staged: 0, real: 0 });
+});

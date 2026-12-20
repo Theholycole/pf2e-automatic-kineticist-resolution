@@ -296,9 +296,12 @@ function tellUser(userId, text) {
 // ---------------------------------------------------------------- one card, read fresh: its public state and the GM's ledger
 
 // (Hidden creatures' rows and what was applied to them live in a GM-whispered ledger message, never in the public card. Suite review 12-20.)
+// (Only the rows the stored card lists — by id, no names — count: a ledger write that landed while the card's didn't adds nothing.)
 function ledgerOf(state) {
     const message = state?.ledgerId ? game.messages.get(state.ledgerId) : null;
-    return message?.flags?.[MODULE_ID]?.ledger ? clone(message.flags[MODULE_ID].ledger) : { cardId: state?.id ?? null, targets: [], log: [] };
+    const ledger = message?.flags?.[MODULE_ID]?.ledger ? clone(message.flags[MODULE_ID].ledger) : { cardId: state?.id ?? null, targets: [], log: [] };
+    if (Array.isArray(state?.secretIds)) ledger.targets = ledger.targets.filter(row => state.secretIds.includes(row.id));
+    return ledger;
 }
 
 function loadCard(messageId) {
@@ -327,6 +330,7 @@ async function saveCard(message, state, ledger) {
         state.targets.splice(state.targets.indexOf(row), 1);
         ledger.targets.push(row);
     }
+    state.secretIds = ledger.targets.map(row => row.id);
     if (ledger.targets.length || ledger.log.length) {
         const existing = state.ledgerId ? game.messages.get(state.ledgerId) : null;
         if (existing) await existing.update({ [`flags.${MODULE_ID}.ledger`]: ledger }).catch(error => console.warn(`${MODULE_ID} | ledger`, error));
@@ -404,7 +408,7 @@ const OPS = {
     async create({ state }) {
         const actor = fromUuidSync(state.sourceActorUuid);
         // (A new card starts open and empty of results, whatever the asking client sent.)
-        Object.assign(state, { status: "open", receipts: {}, pending: null, log: [], missing: [], failures: [], ledgerId: null, creationsPlaced: false, stagedCreations: null, spellResolved: false, spellLog: null, regionUuid: null });
+        Object.assign(state, { status: "open", receipts: {}, pending: null, log: [], missing: [], failures: [], ledgerId: null, secretIds: [], creationsPlaced: false, stagedCreations: null, spellResolved: false, spellLog: null, regionUuid: null });
         const rows = [];
         admitRows(state, rows, state.targets.map(entry => ({ ...entry, secret: entry.secret || isHiddenToken(entry.tokenUuid) })));
         state.targets = rows.filter(row => !row.secret);
@@ -484,7 +488,8 @@ const OPS = {
     /** Creations' points staged by the owner on the card's scene; made when the GM applies (or confirms after). */
     async stageCreations({ placements, sceneId }, userId, card) {
         const { state, message } = card;
-        if (state.creationsPlaced) return { status: "locked" };
+        // (Once making them has begun, the points stay as they were: a retry finds what was made, never a different list.)
+        if (state.creationsPlaced || state.pending === "creations" || state.placedCreations?.length) return { status: "locked" };
         if (sceneId !== cardSceneId(state, message)) { tellUser(userId, `${state.itemName}: place its creations on the scene where it was used.`); return { status: "refused" }; }
         state.stagedCreations = placements;
         return { status: (await card.save()) ? "staged" : "failed" };
