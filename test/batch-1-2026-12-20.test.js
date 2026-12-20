@@ -62,7 +62,8 @@ t("creations are staged by the owner and made once by the GM's Apply on the card
 t("Astra's hold on 480d4f1: secrecy read at each step, a lost ledger stops everything, a landed-then-thrown change isn't replayed, a swapped token isn't hit", () => {
     assert.deepEqual(out["hold:hide"], { first: "applied", second: "refused", hp: [40, 40], publicName: false, damageWhispers: [2, 0], gmNote: false });
     assert.deepEqual(out["hold:lost"], { first: "stopped", second: "stopped", hp: [50, 50], publicName: false, damageWhispers: [], gmNote: true });
-    assert.deepEqual(out["hold:lateThrow"], { first: "applied", second: "refused", hp: [40, 40], publicName: null, damageWhispers: [0, 0], gmNote: false });
+    // (Damage that lands then throws: its size can't be read back — resistances —, so the GM settles it; never replayed on its own.)
+    assert.deepEqual(out["hold:lateThrow"], { first: "reconcile", second: "reconcile", hp: [40, 40], publicName: null, damageWhispers: [0, 0], gmNote: false });
     assert.deepEqual(out["hold:swap"], { first: "partial", second: "incomplete", hp: [50, 40], publicName: null, damageWhispers: [0], gmNote: false });
     assert.deepEqual(out["hold:unknown"], { first: "reconcile", second: "reconcile", steps: ["tracker"], third: "applied", status: "applied" });
 });
@@ -72,4 +73,12 @@ t("Astra's hold: Ocean's Balm's single target; failed healing holds its Effect a
     assert.deepEqual(out["hold:failed"], { first: "partial", second: "applied", hp: [56, 50], immunities: 1, excluded: [false] });
     assert.deepEqual(out["hold:race"], { results: ["updated", "refused"], bound: ["Scene.scene.Region.simultaneous", null] });
     assert.deepEqual(out["hold:creations"], { first: "partial", mid: { placed: false, made: 1, log: false }, second: "applied", made: 2, placed: true });
+});
+
+t("Astra's recheck on e36a3dc: area and occupants in one write; creations found by their mark, only on the card's scene; healing settled on its own evidence", () => {
+    assert.deepEqual(out["recheck:region"], { first: "failed", mid: { bound: null, rows: 0 }, second: "updated", bound: "Scene.scene.Region.veto-r", rows: 1 });
+    assert.deepEqual(out["recheck:late"], { first: "applied", second: "refused", onCardScene: 1, elsewhere: 0, placed: true });
+    assert.deepEqual(out["recheck:gone"], { first: "partial", second: "applied", onCardScene: 1, elsewhere: 0, placed: true });
+    assert.deepEqual(out["recheck:record"], { first: "failed", second: "placed", onCardScene: 1, elsewhere: 0, placed: true });
+    assert.deepEqual(out["recheck:injury"], { first: "reconcile", mid: { hp: 49, effects: 0 }, second: "applied", hp: 55, immunities: 1 });
 });

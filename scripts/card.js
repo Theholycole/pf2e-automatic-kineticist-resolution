@@ -371,6 +371,23 @@ function targetLimit(plan) {
     return limits.length ? Math.min(...limits) : null;
 }
 
+/** Tokens added to a card's rows (in memory; the caller saves): on its scene, one creature once, within its limit. */
+function admitTokens(card, tokenUuids) {
+    const { state } = card;
+    const actor = fromUuidSync(state.sourceActorUuid);
+    const rows = card.rows();
+    const fresh = [];
+    for (const uuid of tokenUuids ?? []) {
+        const token = fromUuidSync(uuid);
+        if (!token?.actor || (token.parent?.id ?? null) !== (cardSceneId(state, card.message) ?? token.parent?.id ?? null)) continue;
+        const entry = targetEntry(token);
+        entry.ally = isAlly(actor, entry);
+        fresh.push(entry);
+    }
+    admitRows(state, rows, fresh);
+    for (const entry of fresh) if (rows.includes(entry)) (entry.secret ? card.ledger.targets : state.targets).push(entry);
+}
+
 // (A row's place on the card: one creature once — a linked actor's second token is the same creature —, and no more than the printed number.)
 function admitRows(state, rows, entries) {
     const max = targetLimit(state.plan);
@@ -422,19 +439,7 @@ const OPS = {
         return { status: (await card.save()) ? "updated" : "failed" };
     },
     async addTargets({ tokenUuids }, userId, card) {
-        const { state } = card;
-        const actor = fromUuidSync(state.sourceActorUuid);
-        const rows = card.rows();
-        const fresh = [];
-        for (const uuid of tokenUuids ?? []) {
-            const token = fromUuidSync(uuid);
-            if (!token?.actor || (token.parent?.id ?? null) !== (cardSceneId(state, card.message) ?? token.parent?.id ?? null)) continue;
-            const entry = targetEntry(token);
-            entry.ally = isAlly(actor, entry);
-            fresh.push(entry);
-        }
-        admitRows(state, rows, fresh);
-        for (const entry of fresh) if (rows.includes(entry)) (entry.secret ? card.ledger.targets : state.targets).push(entry);
+        admitTokens(card, tokenUuids);
         return { status: (await card.save()) ? "updated" : "failed" };
     },
     async apply(payload, userId, card) {
@@ -465,12 +470,15 @@ const OPS = {
         const claimed = await inCardTurn(`region:${regionUuid}`, async () => {
             const why = regionRefusal(region, state, message, userId);
             if (why) { tellUser(userId, `${state.itemName}: ${why}.`); return { status: "refused", reason: why }; }
+            // (The area and the creatures in it written together: both land or the card says it failed, and asking again is safe.)
             state.regionUuid = region.uuid;
             state.areaCenter = { x: region.shapes?.[0]?.x ?? null, y: region.shapes?.[0]?.y ?? null };
-            return (await card.save()) ? null : { status: "failed" };
+            admitTokens(card, tokenUuids);
+            if (await card.save()) return null;
+            tellUser(userId, `${state.itemName}: the area couldn't be saved on the card; use it again.`);
+            return { status: "failed" };
         });
         if (claimed) return claimed;
-        if (tokenUuids?.length) await OPS.addTargets({ tokenUuids }, userId, loadCard(message.id));
         return { status: "updated" };
     },
     /** Creations' points staged by the owner on the card's scene; made when the GM applies (or confirms after). */
@@ -776,10 +784,12 @@ async function applyCard(card, { choice = null, key = null } = {}) {
             const outcome = verify?.() ?? (step.retrySafe ? "unchanged" : "unknown");
             state.pending = null;
             if (outcome === "changed") {
-                // (It landed, then something after it threw: recorded as done, never replayed.)
+                // (Exactly what it would have done is there: recorded as done, never replayed.)
                 lines = [`${step.key}: done, with an error after it (${error.message})`];
             } else {
                 (outcome === "unchanged" ? failed : uncertain).push({ key: step.key, text: error.message, secret });
+                // (Kept on the card at once: the next step's write carries it, whatever happens after.)
+                if (outcome !== "unchanged") state.uncertain = [...new Set([...(state.uncertain ?? []), step.key])];
                 if (target) held.add(target);
                 continue;
             }
@@ -789,7 +799,6 @@ async function applyCard(card, { choice = null, key = null } = {}) {
         state.pending = null;
         if (!(await card.save())) return stopped(card, `“${step.key}” was done but couldn't be recorded — check it, then mark it done or run it again`);
     }
-    state.uncertain = uncertain.map(entry => entry.key);
     if (first) state.log.push(...notes);
     if (r.creations?.length && !state.creationsPlaced) state.log.push("Creations: use “Place creations” on the card, then the GM confirms them.");
     if (r.kind === "spell" && !state.spellResolved) state.log.push(`${r.spell.name}: use “Resolve the spell” on the card (the spell module's card follows).`);
@@ -806,14 +815,28 @@ async function applyCard(card, { choice = null, key = null } = {}) {
     return { status: uncertain.length ? "reconcile" : state.status, log: state.log, failed: outcomes.map(entry => entry.key) };
 }
 
-/** What a change would visibly alter on its creature (HP, temporary HP, its items): read again after an error, to tell landed from not. */
+/**
+ * After an error, what the change itself would have left: "changed" only on its own evidence (the healing's exact gain, the temporary HP's
+ * value, an Effect of this impulse added), "unchanged" when the creature is as it was, "unknown" otherwise — damage too, since resistances
+ * make its size unknowable — for the GM to settle. Null for changes with nothing to read.
+ */
 function outcomeProbe(change, context) {
     if (!["damage", "heal", "tempHp", "effect", "condition"].includes(change.op)) return null;
     const actor = change.target === "source" ? context.sourceActor : context.targets?.get?.(change.target)?.actor;
     if (!actor) return null;
-    const read = () => JSON.stringify([actor.system?.attributes?.hp?.value ?? actor.hp ?? null, actor.system?.attributes?.hp?.temp ?? null, actor.items?.size ?? null, actor.itemTypes?.effect?.length ?? null, actor.itemTypes?.condition?.length ?? null]);
-    const before = read();
-    return () => (read() === before ? "unchanged" : "changed");
+    const hp = () => Number(actor.system?.attributes?.hp?.value ?? actor.hp ?? 0);
+    const temp = () => Number(actor.system?.attributes?.hp?.temp ?? 0);
+    const items = () => [...(actor.items ?? actor.itemTypes?.effect ?? [])];
+    const ours = () => items().filter(item => item.flags?.[MODULE_ID]?.instance === context.instanceId).length;
+    const all = () => JSON.stringify([hp(), temp(), items().length, actor.itemTypes?.condition?.length ?? 0]);
+    const before = { hp: hp(), temp: temp(), ours: ours(), all: all(), max: Number(actor.system?.attributes?.hp?.max ?? Infinity) };
+    return () => {
+        if (all() === before.all) return "unchanged";
+        if (change.op === "heal") { const amount = Number(change.amount ?? context.healingTotal ?? 0); return hp() - before.hp === Math.min(amount, before.max - before.hp) ? "changed" : "unknown"; }
+        if (change.op === "tempHp") return temp() === Math.max(before.temp, Number(change.amount)) && hp() === before.hp ? "changed" : "unknown";
+        if (change.op === "effect" || (change.op === "condition" && change.duration)) return ours() === before.ours + 1 ? "changed" : "unknown";
+        return "unknown";
+    };
 }
 
 /** Applying stopped: the GMs told, the card left as it stands for the next Apply or the GM's answer. */

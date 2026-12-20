@@ -310,4 +310,47 @@ for (const mode of ["normal", "immune", "excluded", "empty", "self", "immune bef
     out["hold:unknown"] = { first: u1.status, second: u2.status, steps: u2.steps, third: u3.status, status: flag(sc).status };
 }
 
+// Astra's recheck on e36a3dc: the area and its creatures in one write; a creation made then an error; the card's scene gone; the confirmation's
+// record refused; healing that errors while something else changes the creature.
+{
+    const region = put({ id: "veto-r", uuid: "Scene.scene.Region.veto-r", parent: scene, flags: {}, shapes: [{ x: 1, y: 2 }], testPoint: () => false });
+    onRegionCreated(region, {}, "gm");
+    globalThis[Symbol.for(`${ID}.regionsMade`)].get(region.uuid).at = Date.now() + 5;
+    const inside = person("Inside");
+    const m = await open("Scorching Column", []);
+    messages.get(m.id).veto = () => true;
+    const first = await op(m, "useRegion", { regionUuid: region.uuid, tokenUuids: [inside.uuid] });
+    const mid = { bound: flag(m).regionUuid, rows: flag(m).targets.length };
+    messages.get(m.id).veto = null;
+    const second = await op(m, "useRegion", { regionUuid: region.uuid, tokenUuids: [inside.uuid] });
+    out["recheck:region"] = { first: first.status, mid, second: second.status, bound: flag(m).regionUuid, rows: flag(m).targets.length };
+    const create = scene.createEmbeddedDocuments, scenes = game.scenes.get;
+    for (const mode of ["late", "gone", "record"]) {
+        scene.made = []; elsewhere.made = []; scene.regions = [];
+        const placements = [{ entry: { name: "Hedge", length: 10, width: 5, difficult: true }, kind: "region", point: { x: 0, y: 0 } }];
+        const c = await open("Crawling Fire", []);
+        if (mode === "record") await op(c, "apply");
+        await as(player, c, "stageCreations", { placements, sceneId: "scene" });
+        if (mode === "late") scene.createEmbeddedDocuments = async (...args) => { await create.apply(scene, args); throw Error("after create"); };
+        if (mode === "gone") { game.scenes.get = () => null; canvas.scene = elsewhere; }
+        let writes = 0;
+        if (mode === "record") messages.get(c.id).veto = () => ++writes === 2;
+        const action = mode === "record" ? "placeCreations" : "apply";
+        const r1 = await op(c, action);
+        scene.createEmbeddedDocuments = create; game.scenes.get = scenes; canvas.scene = scene; messages.get(c.id).veto = null;
+        const r2 = await op(c, action);
+        out[`recheck:${mode}`] = { first: r1.status, second: r2.status, onCardScene: scene.made.length, elsewhere: elsewhere.made.length, placed: flag(c).creationsPlaced };
+    }
+    const t = person("Injured");
+    const b = await open("Ocean's Balm", [t]);
+    flag(b).healing = { total: 6 };
+    const heal = t.actor.applyDamage.bind(t.actor);
+    t.actor.applyDamage = async () => { t.actor.hp -= 1; throw Error("concurrent injury"); };
+    const i1 = await op(b, "apply");
+    const hurt = { hp: t.actor.hp, effects: t.actor.itemTypes.effect.length };
+    t.actor.applyDamage = heal;
+    const i2 = await op(b, "reconcile", { key: i1.steps?.[0] ?? flag(b).uncertain?.[0], choice: "again" });
+    out["recheck:injury"] = { first: i1.status, mid: hurt, second: i2.status, hp: t.actor.hp, immunities: t.actor.itemTypes.effect.filter(e => e.flags?.[ID]?.immunity).length };
+}
+
 console.log(JSON.stringify(out));

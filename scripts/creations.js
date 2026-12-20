@@ -82,13 +82,12 @@ async function chooseSize(entry) {
 export async function placeCreationsOp(payload, userId, card) {
     const state = card?.state;
     if (!state?.stagedCreations?.length || state.creationsPlaced) return { status: "locked" };
-    if (state.pending === "creations") return { status: "reconcile", step: "creations" };
     state.pending = "creations";
     if (!(await card.save())) return { status: "failed" };
     let made;
     try { made = await commitCreations(state); }
     catch (error) {
-        // (Some weren't made: those that were are recorded on the card, so confirming again makes only the rest.)
+        // (Some weren't made: those that were are found on the scene by their mark, so confirming again makes only the rest.)
         state.pending = null;
         await card.save();
         notifyError(state.itemName, error);
@@ -98,25 +97,37 @@ export async function placeCreationsOp(payload, userId, card) {
     state.pending = null;
     state.receipts = { ...(state.receipts ?? {}), creations: true };
     state.log = [...(state.log ?? []), `Placed: ${made.join(", ")}`];
-    await card.save();
+    // (Not recorded: say so. Confirming again is safe — what was made is found, never made twice.)
+    if (!(await card.save())) { notifyError(state.itemName, new Error("the creations were made but the card couldn't record it; confirm again to finish")); return { status: "failed" }; }
     return { status: "placed", made };
 }
 
 /** The GM's side: tokens, walls, regions and food cards, from the card's staged points, on the scene the impulse was used on. */
 export async function commitCreations(state) {
     const actor = await fromUuid(state.sourceActorUuid);
-    const scene = (state.sceneId ? game.scenes?.get?.(state.sceneId) : null) ?? canvas.scene;
+    // (Only on the scene the impulse was used on: gone, nothing is made anywhere.)
+    const scene = state.sceneId ? game.scenes?.get?.(state.sceneId) ?? null : null;
+    if (!scene) throw new Error("the scene it was used on is gone; nothing was made");
     const made = [], failed = [];
     state.placedCreations ??= [];
+    // (Each document made carries the impulse and its place in the list; one already on the scene — made before an error — is found, not made again.)
+    const mark = index => ({ instance: state.id, placement: index });
+    const existing = index => {
+        for (const collection of ["tokens", "walls", "regions"]) {
+            const found = [...(scene[collection] ?? [])].find(doc => doc.flags?.[MODULE_ID]?.instance === state.id && doc.flags[MODULE_ID].placement === index);
+            if (found) return found;
+        }
+        return game.messages?.contents?.find?.(message => message.flags?.[MODULE_ID]?.food?.instance === state.id && message.flags[MODULE_ID].food.placement === index) ?? null;
+    };
     for (const [index, placement] of (state.stagedCreations ?? []).entries()) {
-        // (Each one made is checked and recorded by its place in the list: a retry never makes it twice.)
         if (state.placedCreations.includes(index)) continue;
+        if (existing(index)) { state.placedCreations.push(index); made.push(placement.entry?.name); continue; }
         const before = made.length;
         try {
             if (placement.kind === "token" && placement.point) {
                 const base = await creationActor(placement.entry, state, actor);
                 const tokenSource = (await base.getTokenDocument({ x: placement.point.x, y: placement.point.y, actorLink: false, name: `${placement.entry.name} (${actor.name})`,
-                    disposition: actor.prototypeToken?.disposition ?? 1, flags: { [MODULE_ID]: { instance: state.id, creation: placement.entry.name, source: actor.uuid, ...(placement.mount ? { mountFor: placement.mount } : {}) } } })).toObject();
+                    disposition: actor.prototypeToken?.disposition ?? 1, flags: { [MODULE_ID]: { ...mark(index), creation: placement.entry.name, source: actor.uuid, ...(placement.mount ? { mountFor: placement.mount } : {}) } } })).toObject();
                 const [token] = await scene.createEmbeddedDocuments("Token", [tokenSource]);
                 if (!token) throw new Error("its token wasn't created");
                 // (The kineticist's owners control their creation.)
@@ -125,27 +136,33 @@ export async function commitCreations(state) {
             } else if (placement.kind === "wall") {
                 const [a, b] = placement.points;
                 const [wall] = await scene.createEmbeddedDocuments("Wall", [{ c: [a.x, a.y, b.x, b.y], move: CONST.WALL_MOVEMENT_TYPES?.NORMAL ?? 20, sight: placement.entry.name === "Scrap Barricade" ? CONST.WALL_SENSE_TYPES?.NORMAL ?? 20 : CONST.WALL_SENSE_TYPES?.NORMAL ?? 20, light: CONST.WALL_SENSE_TYPES?.NORMAL ?? 20, sound: CONST.WALL_SENSE_TYPES?.LIMITED ?? 10,
-                    flags: { [MODULE_ID]: { instance: state.id, made: true, creation: placement.entry.name, sections: placement.entry.ac ? { ac: placement.entry.ac, hardness: placement.entry.hardness, hp: placement.entry.hp } : null, onDestroyed: placement.entry.onDestroyed ?? null } } }]);
+                    flags: { [MODULE_ID]: { ...mark(index), made: true, creation: placement.entry.name, sections: placement.entry.ac ? { ac: placement.entry.ac, hardness: placement.entry.hardness, hp: placement.entry.hp } : null, onDestroyed: placement.entry.onDestroyed ?? null } } }]);
                 if (!wall) throw new Error("its wall wasn't created");
                 made.push(`${placement.entry.name} (wall)`);
+                state.placedCreations.push(index);
+                // (The collapse reminder is a note: the wall stands whether or not it posts.)
                 if (placement.entry.onDestroyed?.collapse) await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor }), whisper: ChatMessage.getWhisperRecipients("GM").map(user => user.id),
                     content: `<p><strong>${escapeHTML(placement.entry.name)}</strong>: each 10-foot section has AC ${placement.entry.ac}, Hardness ${placement.entry.hardness}, ${placement.entry.hp} HP. If any section is destroyed, the wall collapses: ${escapeHTML(componentsFormula(placement.entry.onDestroyed.damage))} (basic Reflex, class DC) to each adjacent creature — target them and use the impulse's card again, or roll it from here.</p>`,
-                    flags: { [MODULE_ID]: { collapse: { wallUuid: wall?.uuid ?? null, damage: placement.entry.onDestroyed.damage, save: placement.entry.onDestroyed.save, sourceActorUuid: actor.uuid, dc: state.dc } } } });
+                    flags: { [MODULE_ID]: { collapse: { wallUuid: wall?.uuid ?? null, damage: placement.entry.onDestroyed.damage, save: placement.entry.onDestroyed.save, sourceActorUuid: actor.uuid, dc: state.dc } } } }).catch(error => console.warn(`${MODULE_ID} | collapse note`, error));
             } else if (placement.kind === "region") {
                 const size = scene.grid?.size ?? canvas.grid.size, feet = scene.grid?.distance ?? canvas.grid.distance;
                 const width = (placement.entry.length ?? 5) / feet * size, height = (placement.entry.width ?? 5) / feet * size;
                 const [region] = await scene.createEmbeddedDocuments("Region", [{ name: `${placement.entry.name} (${actor.name})`, color: "#55aa55", shapes: [{ type: "rectangle", x: placement.point.x, y: placement.point.y, width, height, rotation: 0, hole: false }],
                     behaviors: placement.entry.difficult ? [{ name: `${placement.entry.name}: difficult terrain`, type: "modifyMovementCost", system: { difficulties: { walk: 2, travel: 2 } } }] : [],
-                    flags: { [MODULE_ID]: { instance: state.id, made: true, creation: placement.entry.name, cover: placement.entry.cover ?? null, climbDc: placement.entry.climbDc ?? null } } }]);
+                    flags: { [MODULE_ID]: { ...mark(index), made: true, creation: placement.entry.name, cover: placement.entry.cover ?? null, climbDc: placement.entry.climbDc ?? null } } }]);
                 if (!region) throw new Error("its area wasn't created");
                 made.push(placement.entry.name);
             } else if (placement.kind === "food") {
-                const card = await foodCard(placement.entry, state, actor);
+                const card = await foodCard(placement.entry, state, actor, index);
                 if (!card) throw new Error("its card wasn't posted");
                 made.push(placement.entry.name);
             }
-            if (made.length > before) state.placedCreations.push(index);
-        } catch (error) { failed.push(`${placement.entry?.name}: ${error.message}`); }
+            if (made.length > before && !state.placedCreations.includes(index)) state.placedCreations.push(index);
+        } catch (error) {
+            // (Made, then an error: found by its mark and kept.)
+            if (existing(index)) { state.placedCreations.push(index); made.push(placement.entry?.name); continue; }
+            failed.push(`${placement.entry?.name}: ${error.message}`);
+        }
     }
     if (failed.length) throw new Error(`not made — ${failed.join("; ")}`);
     return made;
@@ -178,13 +195,13 @@ async function creationActor(entry, state, sourceActor) {
 }
 
 /** A food card (Fresh Produce, the bladderwort's fruit): the creature eats it with an Interact action to regain HP and get its Effect. */
-async function foodCard(entry, state, actor) {
+async function foodCard(entry, state, actor, placement = null) {
     const recipient = state.targets.find(t => !t.excluded);
     return ChatMessage.create({
         speaker: ChatMessage.getSpeaker({ actor }),
         content: `<p><strong>${escapeHTML(entry.name)}</strong>${recipient ? ` for ${escapeHTML(recipient.name)}` : ""}: eat it (Interact) to regain ${escapeHTML(componentsFormula(entry.food?.components ?? []))} HP.${entry.food?.spoils ? " It withers at the start of the kineticist's next turn." : ""}</p>`,
         flags: { [MODULE_ID]: { food: { name: entry.name, components: entry.food?.components ?? [], immunityRounds: entry.food?.immunityRounds ?? null, effectUuid: state.plan.resolution.effects.find(effect => effect.uuid && effect.linked)?.uuid ?? null,
-            recipientActorUuid: recipient?.actorUuid ?? null, sourceActorUuid: actor.uuid, instance: state.id, eaten: false, itemName: state.itemName, slug: state.plan.source.slug } } }
+            recipientActorUuid: recipient?.actorUuid ?? null, sourceActorUuid: actor.uuid, instance: state.id, placement, eaten: false, itemName: state.itemName, slug: state.plan.source.slug } } }
     });
 }
 
