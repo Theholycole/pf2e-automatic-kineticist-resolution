@@ -48,6 +48,11 @@ t("Extract Element: an expired Effect changes nothing; with no resistance or imm
     assert.deepEqual(out["extract:weakness exception"], { total: 10, skipIWR: true });
     // (Cole, 2026-12-20: only the highest weakness, once for the roll — wood 5 over bludgeoning 3, whatever the instances or their order.)
     assert.deepEqual(out["extract:wood once"], [15, 25, 25]);
+    // (And with no resistance or immunity: PF2e would stack them (18, 28, 28), so the module adjusts — 15, 25, 25 in either order.)
+    assert.deepEqual(out["extract:wood once, no resistance"], [15, 25, 25]);
+    // (Controls: not extracted — PF2e's own handling, untouched; one weakness and nothing to adjust — PF2e's too.)
+    assert.deepEqual(out["extract:not extracted"], [{ total: 10, skipIWR: false }, { total: 20, skipIWR: false }]);
+    assert.deepEqual(out["extract:one weakness, no resistance"], { total: 10, skipIWR: false, notes: [] });
 });
 
 t("Pacifying Infusion: two impulses opened together — one is nonlethal; other infusions kept; a refused removal grants nothing and leaves it for exactly one later impulse", () => {

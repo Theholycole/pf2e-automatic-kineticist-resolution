@@ -188,8 +188,8 @@ function iwrApplies(entry, statements) {
 }
 
 /**
- * The damage after Extract Element, or null for PF2e's own handling — no applicable resistance and no immunity to the damage type, or a roll
- * without typed instances, or with persistent ones. Per instance: applicable resistances are ignored, an immunity to its damage type becomes
+ * The damage after Extract Element, or null for PF2e's own handling — no applicable resistance, no immunity to the damage type and no
+ * stacking of weaknesses, or a roll without typed instances, or with persistent ones. Per instance: applicable resistances are ignored, an immunity to its damage type becomes
  * resistance equal to the creature's level, other immunities stand. Weaknesses (Cole, 2026-12-20): only the highest weakness that applies to
  * any damaged instance, added once for the roll.
  */
@@ -205,9 +205,18 @@ export function extractedDamage(actor, roll, rollOptions = []) {
         return { type, amount: Number(instance.total ?? 0), statements, typeImmunity: immunities.find(entry => entry.type === type) ?? null,
             otherImmunity: immunities.find(entry => entry.type !== type) ?? null, resisted: list("resistances").filter(entry => iwrApplies(entry, statements)) };
     });
-    if (!rows.some(row => row.typeImmunity || row.resisted.length)) return null;
-    const notes = [];
     const weaknesses = list("weaknesses");
+    // (Cole, 2026-12-20: "only the highest weakness should apply regardless of whether there's a resistance or immunity." With nothing to
+    // adjust, PF2e's own handling stays unless it would add more than that one weakness — its per-instance highest plus apply-once ones.)
+    if (!rows.some(row => row.typeImmunity || row.resisted.length)) {
+        const hit = rows.filter(row => !row.otherImmunity && row.amount > 0);
+        const value = entry => Number(entry.value ?? 0);
+        const once = weaknesses.filter(entry => entry.applyOnce && hit.some(row => iwrApplies(entry, row.statements)));
+        const native = hit.reduce((sum, row) => sum + Math.max(0, ...weaknesses.filter(entry => !entry.applyOnce && iwrApplies(entry, row.statements)).map(value)), 0) + once.reduce((sum, entry) => sum + value(entry), 0);
+        const highest = Math.max(0, ...weaknesses.filter(entry => hit.some(row => iwrApplies(entry, row.statements))).map(value));
+        if (native <= highest) return null;
+    }
+    const notes = [];
     const damaged = [];
     let total = 0;
     for (const row of rows) {

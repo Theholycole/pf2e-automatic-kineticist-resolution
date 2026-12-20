@@ -192,23 +192,28 @@ const wheelTargets = () => { const ally = person(`Ally ${n}`), foe = person(`Foe
     out["extract:area resisted+weak"] = await tremor("mixed", a => { extracted(a); a.attributes = { resistances: [{ type: "bludgeoning", value: 5 }], weaknesses: [{ type: "area-damage", value: 5 }], immunities: [] }; });
     out["extract:weakness exception"] = await tremor("except", a => { extracted(a); a.attributes = { resistances: [{ type: "physical", value: 5 }], weaknesses: [{ type: "bludgeoning", value: 4, exceptions: ["area-damage"] }], immunities: [] }; });
     // (A wood impulse: bludgeoning resistance ignored; only the highest weakness (wood 5 over bludgeoning 3), once for the roll — in either order.)
-    const wood = async (label, json) => {
+    const wood = async (label, json, { resist = true, extract = true, full = false } = {}) => {
         const t = person(`Extract ${label}`);
-        extracted(t.actor);
-        t.actor.attributes = { resistances: [{ type: "bludgeoning", value: 5 }], weaknesses: [{ type: "bludgeoning", value: 3 }, { type: "wood", value: 5, applyOnce: true }], immunities: [] };
+        if (extract) extracted(t.actor);
+        t.actor.attributes = { resistances: resist ? [{ type: "bludgeoning", value: 5 }] : [], weaknesses: [{ type: "bludgeoning", value: 3 }, { type: "wood", value: 5, applyOnce: true }], immunities: [] };
         let got = null;
         t.actor.applyDamage = async ({ damage, skipIWR }) => { got = { total: damage.total ?? damage, skipIWR: Boolean(skipIWR) }; };
         const m = await open("Flying Flame", [t]);
         flag(m).plan.traits = [...flag(m).plan.traits.filter(trait => trait !== "fire"), "wood"];
         flag(m).targets[0].degree = "failure"; flag(m).damage = { json, total: JSON.parse(json).total };
         await op(m, "apply");
-        return got.total;
+        return full ? got : got.total;
     };
     out["extract:wood once"] = [
         await wood("wood one", '{"total":10,"instances":[{"type":"bludgeoning","total":10}]}'),
         await wood("wood b+p", '{"total":20,"instances":[{"type":"bludgeoning","total":10},{"type":"piercing","total":10}]}'),
         await wood("wood p+b", '{"total":20,"instances":[{"type":"piercing","total":10},{"type":"bludgeoning","total":10}]}')
     ];
+    // (Cole, 2026-12-20: the same with no resistance — still only the highest weakness, once; not extracted, PF2e's own handling.)
+    const b = '{"total":10,"instances":[{"type":"bludgeoning","total":10}]}', bp = '{"total":20,"instances":[{"type":"bludgeoning","total":10},{"type":"piercing","total":10}]}', pb = '{"total":20,"instances":[{"type":"piercing","total":10},{"type":"bludgeoning","total":10}]}';
+    out["extract:wood once, no resistance"] = [await wood("nores one", b, { resist: false }), await wood("nores b+p", bp, { resist: false }), await wood("nores p+b", pb, { resist: false })];
+    out["extract:not extracted"] = [await wood("plain one", b, { resist: false, extract: false, full: true }), await wood("plain res", bp, { extract: false, full: true })];
+    out["extract:one weakness, no resistance"] = await run("one weak", a => { extracted(a); a.attributes = { resistances: [], weaknesses: [{ type: "fire", value: 3 }], immunities: [] }; }, fire);
     out["extract:none"] = await run("none", a => { a.attributes = { resistances: [{ type: "fire", value: 5 }], weaknesses: [], immunities: [] }; }, fire);
 }
 
