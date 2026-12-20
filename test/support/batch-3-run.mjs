@@ -23,6 +23,7 @@ function person(name, { owners = [], parent = scene } = {}) {
     const actor = put({ id: name, uuid: `Actor.${name}`, owners, level: 12, type: "character", name, flags: { [ID]: {} }, itemTypes: { effect: [], feat: [], condition: [] }, system: { attributes: { hp: { temp: 0 } } }, hp: 50, traits: new Set(),
         getRollOptions: () => [], classDC: { dc: { value: 31 } }, testUserPermission(user) { return user.isGM || this.owners.includes(user.id); },
         async setFlag(mod, k, v) { (this.flags[mod] ??= {})[k] = v; },
+        async unsetFlag(mod, k) { const parts = k.split("."); let o = this.flags[mod]; for (const part of parts.slice(0, -1)) o = o?.[part]; if (o) delete o[parts.at(-1)]; },
         async update(d) { for (const [k, v] of Object.entries(d)) patch(this, k, v); return this; },
         async applyDamage({ damage }) {
             if (this.fails) throw new Error(`${name} refused the damage`);
@@ -123,6 +124,11 @@ const wheelTargets = () => { const ally = person(`Ally ${n}`), foe = person(`Foe
         const again = await as(player, card, "nextSeason");
         statuses.push(`again:${again.status}`);
         card = messages.get(next.messageId);
+        if (i === 0) {
+            const t0 = person("Fixed season foe"); await op(card, "addTargets", { tokenUuids: [t0.uuid] }); await op(card, "target", { targetId: flag(card).targets[0].id, patch: { degree: "success" } });
+            out["wheel:fixed"] = { mode: (await as(player, card, "update", { patch: { mode: "Spring" } })).status, modes: (await as(gm, card, "update", { patch: { modes: ["Spring"] } })).status, season: flag(card).mode, kept: flag(card).targets[0].degree };
+            flag(card).targets.length = 0;
+        }
         chain.push(card);
         seasons.push(`${flag(card).mode}:${flag(card).wheel.step}`);
         const s = flag(card);
@@ -172,6 +178,19 @@ const wheelTargets = () => { const ally = person(`Ally ${n}`), foe = person(`Foe
     out["extract:resisted"] = await run("resisted", a => { extracted(a); a.attributes = { resistances: [{ type: "fire", value: 5 }], weaknesses: [{ type: "fire", value: 3 }], immunities: [] }; }, fire);
     out["extract:immune"] = await run("immune", a => { extracted(a); a.attributes = { resistances: [], weaknesses: [], immunities: [{ type: "fire" }] }; }, '{"total":20,"instances":[{"type":"fire","total":20}]}');
     out["extract:other kineticist"] = await run("other", a => { extracted(a, { uuid: "Actor.Someone" }); a.attributes = { resistances: [{ type: "fire", value: 5 }], weaknesses: [], immunities: [] }; }, fire);
+    out["extract:expired"] = await run("expired", a => { extracted(a); a.itemTypes.effect.at(-1).isExpired = true; a.attributes = { resistances: [{ type: "fire", value: 5 }], weaknesses: [], immunities: [] }; }, fire);
+    out["extract:area weakness only"] = await run("area", a => { extracted(a); a.attributes = { resistances: [], weaknesses: [{ type: "area-damage", value: 5 }], immunities: [] }; }, fire);
+    const tremor = async (label, setup) => {
+        const t = person(`Extract ${label}`); setup(t.actor);
+        let got = null;
+        t.actor.applyDamage = async ({ damage, skipIWR }) => { got = { total: damage.total ?? damage, skipIWR: Boolean(skipIWR) }; };
+        const m = await open("Tremor", [t]);
+        flag(m).targets[0].degree = "failure"; flag(m).damage = { json: '{"total":10,"instances":[{"type":"bludgeoning","total":10}]}', total: 10 };
+        await op(m, "apply");
+        return got;
+    };
+    out["extract:area resisted+weak"] = await tremor("mixed", a => { extracted(a); a.attributes = { resistances: [{ type: "bludgeoning", value: 5 }], weaknesses: [{ type: "area-damage", value: 5 }], immunities: [] }; });
+    out["extract:weakness exception"] = await tremor("except", a => { extracted(a); a.attributes = { resistances: [{ type: "physical", value: 5 }], weaknesses: [{ type: "bludgeoning", value: 4, exceptions: ["area-damage"] }], immunities: [] }; });
     out["extract:none"] = await run("none", a => { a.attributes = { resistances: [{ type: "fire", value: 5 }], weaknesses: [], immunities: [] }; }, fire);
 }
 
@@ -194,6 +213,18 @@ const wheelTargets = () => { const ally = person(`Ally ${n}`), foe = person(`Foe
     const m2 = await open("Tremor", [near]);
     flag(m2).targets[0].degree = "failure"; flag(m2).damage = { json: '{"total":8}', total: 8 };
     await op(m2, "apply");
+    // (Two impulses opened together: one gets it. A refused removal: neither this one nor, later, a second. Other infusions kept.)
+    actor.flags[ID] = { nextBlast: { pacifying: true, twoElement: ["fire", "water"] } };
+    const unset = actor.unsetFlag;
+    actor.unsetFlag = async function (...args) { await new Promise(r => setTimeout(r, 10)); return unset.apply(this, args); };
+    const pair = await Promise.all([open("Tremor", [near]), open("Tremor", [near])]);
+    const parallel = pair.map(c => Boolean(flag(c).pacifying)), kept = actor.flags[ID].nextBlast ?? null;
+    actor.flags[ID] = { nextBlast: { pacifying: true } };
+    actor.unsetFlag = async () => null;
+    const vetoed = Boolean(flag(await open("Tremor", [near])).pacifying), stillArmed = Boolean(actor.flags[ID].nextBlast?.pacifying);
+    actor.unsetFlag = unset;
+    const afterVeto = [await open("Tremor", [near]), await open("Tremor", [near])].map(c => Boolean(flag(c).pacifying));
+    out["pacifying:race"] = { parallel, kept, vetoed, stillArmed, afterVeto };
     out["pacifying"] = { offered, consumed, button, excluded: excluded.status, count: excluded.count, rows: flag(m).targets.map(row => [row.name, Boolean(row.excluded)]), first, note: flag(m).log.some(line => /Pacifying/.test(line)), second: [...seen], secondPacifying: Boolean(flag(m2).pacifying) };
     actor.flags[ID] = {};
 }

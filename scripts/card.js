@@ -97,17 +97,6 @@ export async function openCard({ item, actor, token = null, message = null, targ
     };
     if (plan.resolution.modes?.length && plan.resolution.modes.some(mode => mode.sharedDamage || mode.save)) state.mode = null;
     if (plan.resolution.modeChoice?.count > 1) state.modes = [];
-    // (Pacifying Infusion armed: this impulse — the next action — gains the nonlethal trait; with an area, creatures designated with Safe
-    // Elements can be excluded. Used up by this card, whatever comes of it.)
-    if (!repeat && !season && actor.flags?.[MODULE_ID]?.nextBlast?.pacifying) {
-        const safe = [...new Set(Object.values(actor.flags?.[MODULE_ID]?.safeElements ?? {}).flat())];
-        state.pacifying = { safe: plan.targeting.area ? safe : [] };
-        const rest = { ...actor.flags[MODULE_ID].nextBlast };
-        delete rest.pacifying;
-        if (Object.keys(rest).length) await actor.setFlag(MODULE_ID, "nextBlast", rest).catch(() => null);
-        if (typeof actor.unsetFlag === "function") await actor.unsetFlag(MODULE_ID, Object.keys(rest).length ? "nextBlast.pacifying" : "nextBlast").catch(() => null);
-        else if (actor.flags[MODULE_ID].nextBlast) delete actor.flags[MODULE_ID].nextBlast.pacifying;
-    }
     // (Turn the Wheel of Seasons' next season: its own card — its own creatures and rolls — with the season set, no new junction or duration.)
     if (season) Object.assign(state, { mode: season.mode, wheel: { start: season.start, step: season.step, previous: season.previous ?? null }, junctions: { offers: [], accepted: [], choices: {} }, overflow: null });
     // (Counting as a spell: the DC takes spell-DC modifiers too.)
@@ -272,6 +261,20 @@ function inCardTurn(key, fn) {
     queues.set(key, tail);
     tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
     return run;
+}
+
+/** Pacifying Infusion's flag taken off the kineticist (its other infusions kept); { safe } once it's seen gone, null when not armed or not removed. */
+async function consumePacifying(actor, state, userId) {
+    const armed = () => Boolean((fromUuidSync(actor.uuid) ?? actor).flags?.[MODULE_ID]?.nextBlast?.pacifying);
+    if (!armed()) return null;
+    const others = Object.keys(actor.flags[MODULE_ID].nextBlast).filter(key => key !== "pacifying");
+    try { await actor.unsetFlag(MODULE_ID, others.length ? "nextBlast.pacifying" : "nextBlast"); } catch (error) { console.warn(`${MODULE_ID} | Pacifying Infusion`, error); }
+    if (armed()) {
+        tellUser(userId, `${state.itemName}: Pacifying Infusion couldn't be used up, so this impulse isn't nonlethal; it stays armed.`);
+        return null;
+    }
+    const safe = [...new Set(Object.values(actor.flags?.[MODULE_ID]?.safeElements ?? {}).flat())];
+    return { safe: state.plan.targeting?.area ? safe : [] };
 }
 
 // ---------------------------------------------------------------- who may do what (checked on the GM's side)
@@ -485,7 +488,7 @@ function admitRows(state, rows, entries) {
 }
 
 const OPS = {
-    async create({ state }) {
+    async create({ state }, userId) {
         const actor = fromUuidSync(state.sourceActorUuid);
         // (A new card starts open and empty of results, whatever the asking client sent.)
         Object.assign(state, { status: "open", receipts: {}, pending: null, log: [], missing: [], failures: [], ledgerId: null, secretIds: [], creationsPlaced: false, stagedCreations: null, spellResolved: false, spellOutcome: null, spellLog: null, regionUuid: null });
@@ -497,6 +500,10 @@ const OPS = {
             ui.notifications?.error?.(`${state.itemName}: its hidden creatures couldn't be kept private, so no card was posted.`);
             return { status: "failed" };
         }
+        // (Pacifying Infusion armed: this impulse — the next action — gains the nonlethal trait; with an area, the Safe Elements creatures can
+        // be left out. Used up here on the GM's side, one card at a time per kineticist, and granted only once the flag is seen gone.)
+        state.pacifying = null;
+        if (!state.repeat && !state.wheel && actor) state.pacifying = await inCardTurn(`pacifying:${actor.uuid}`, () => consumePacifying(actor, state, userId));
         const message = await ChatMessage.create({
             speaker: ChatMessage.getSpeaker({ actor }),
             content: `<div class="pf2e-kin-card-title"><strong>${escapeHTML(state.itemName)}</strong> — impulse resolution</div>`,
@@ -511,6 +518,11 @@ const OPS = {
     },
     async update({ patch }, userId, card) {
         const { state } = card;
+        // (A later season's card: its season is set by the wheel, not chosen.)
+        if (state.wheel?.step > 1 && ["mode", "modes"].some(key => key in (patch ?? {}))) {
+            tellUser(userId, `${state.itemName}: this round's season is set by the wheel.`);
+            return { status: "refused", reason: "the season is set by the wheel" };
+        }
         const before = JSON.stringify([state.mode ?? null, state.modes ?? null]);
         mergePatch(state, patch);
         if ("modes" in (patch ?? {})) normalizeChoice(state);

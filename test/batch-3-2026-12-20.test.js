@@ -35,10 +35,25 @@ t("Usurp the Lunar Reins: four options; two different ones in the printed order;
 });
 
 t("Extract Element: only this kineticist's live matter changes the damage — resistance ignored, immunity a resistance of its level, weaknesses kept, the GM told", () => {
-    assert.deepEqual(out["extract:resisted"], { total: 13, skipIWR: true, notes: ["Extract Element — Extract resisted: resistance fire 5 ignored; weakness to fire 3 applies. 13 damage."] });
+    assert.deepEqual(out["extract:resisted"], { total: 13, skipIWR: true, notes: ["Extract Element — Extract resisted: resistance fire 5 to fire ignored; weakness fire 3 applies. 13 damage."] });
     assert.deepEqual(out["extract:immune"], { total: 8, skipIWR: true, notes: ["Extract Element — Extract immune: immunity to fire becomes resistance 12 (20 → 8). 8 damage."] });
     assert.deepEqual(out["extract:other kineticist"], { total: 10, skipIWR: false, notes: [] });
     assert.deepEqual(out["extract:none"], { total: 10, skipIWR: false, notes: [] });
+});
+
+t("Extract Element: an expired Effect changes nothing; with no resistance or immunity to adjust PF2e handles it (area weakness included); mixed resistance + area weakness; a weakness's exceptions kept", () => {
+    assert.deepEqual(out["extract:expired"], { total: 10, skipIWR: false, notes: [] });
+    assert.deepEqual(out["extract:area weakness only"], { total: 10, skipIWR: false, notes: [] });
+    assert.deepEqual(out["extract:area resisted+weak"], { total: 15, skipIWR: true });
+    assert.deepEqual(out["extract:weakness exception"], { total: 10, skipIWR: true });
+});
+
+t("Pacifying Infusion: two impulses opened together — one is nonlethal; other infusions kept; a refused removal grants nothing and leaves it for exactly one later impulse", () => {
+    assert.deepEqual(out["pacifying:race"], { parallel: [true, false], kept: { twoElement: ["fire", "water"] }, vetoed: false, stillArmed: true, afterVeto: [true, false] });
+});
+
+t("a later season's card: its season can't be changed by the owner or the GM, and its rolls stay", () => {
+    assert.deepEqual(out["wheel:fixed"], { mode: "refused", modes: "refused", season: "Summer", kept: "success" });
 });
 
 t("Pacifying Infusion: the next impulse is nonlethal and offers leaving Safe Elements creatures out of its area; the one after is ordinary", () => {

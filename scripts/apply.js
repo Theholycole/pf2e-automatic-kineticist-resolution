@@ -148,9 +148,9 @@ export async function applyDamageChange(actor, change, context) {
         ...(context.countsAs === "spell" ? ["item:type:spell", "spell", "magical"] : context.countsAs === "strike" ? ["action:strike", "strike"] : [])]);
     // (Extract Element's matter from this creature in this kineticist's aura, still there: its resistances ignored, an immunity a resistance.)
     const extracted = extractedBy(actor, context.sourceActor);
-    const adjusted = extracted ? extractedDamage(actor, damage) : null;
+    const adjusted = extracted ? extractedDamage(actor, damage, rollOptions) : null;
     if (adjusted) {
-        if (adjusted.notes.length) await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor: context.sourceActor }), whisper: ChatMessage.getWhisperRecipients("GM").map(user => user.id),
+        await ChatMessage.create({ speaker: ChatMessage.getSpeaker({ actor: context.sourceActor }), whisper: ChatMessage.getWhisperRecipients("GM").map(user => user.id),
             content: `<p><strong>Extract Element</strong> — ${escapeHTML(actor.name)}: ${adjusted.notes.map(escapeHTML).join("; ")}. ${adjusted.total} damage.</p>` }).catch(() => null);
         const DamageRoll = DamageRollClass();
         const flat = await new DamageRoll(`${adjusted.total}[untyped]`).evaluate();
@@ -159,37 +159,65 @@ export async function applyDamageChange(actor, change, context) {
     return actor.applyDamage({ damage, token: token?.object ?? token ?? undefined, item: context.item ?? undefined, rollOptions, skipIWR: Boolean(change.skipIwr) });
 }
 
-/** The creature's live "Elemental Matter Extracted" Effect from this kineticist (null: none, or another kineticist's). */
+/** The creature's live (not expired) "Elemental Matter Extracted" Effect from this kineticist (null: none, expired, or another kineticist's). */
 export function extractedBy(actor, source) {
     if (!actor || !source?.uuid) return null;
     return (actor.itemTypes?.effect ?? []).find(effect => {
+        if (effect.isExpired || effect.system?.expired) return false;
         const flags = effect.flags?.[MODULE_ID] ?? {};
         return flags.sourceActor === source.uuid && (flags.extracted || flags.generated === "extracted" || effect.name === "Elemental Matter Extracted");
     }) ?? null;
 }
 
+const PHYSICAL = new Set(["bludgeoning", "piercing", "slashing", "bleed"]);
+const ENERGY = new Set(["acid", "cold", "electricity", "fire", "force", "sonic", "vitality", "void"]);
+
+/** The statements an IWR entry is tested against for one damage instance: the damage's roll options and the instance's own. */
+function instanceStatements(instance, rollOptions) {
+    const type = instance.type ?? "untyped";
+    const own = instance.formalDescription instanceof Set ? [...instance.formalDescription] : [];
+    return new Set([...(rollOptions ?? []), ...own, "damage", `damage:type:${type}`, ...(PHYSICAL.has(type) ? ["damage:category:physical"] : ENERGY.has(type) ? ["damage:category:energy"] : [])]);
+}
+
+/** Does this IWR entry apply? PF2e's own predicate (type and exceptions) when the entry has one; else a plain reading of its type. */
+function iwrApplies(entry, statements) {
+    if (typeof entry?.test === "function") return entry.test([...statements]);
+    const reads = type => type === "all-damage" ? statements.has("damage") : type === "physical" || type === "energy" ? statements.has(`damage:category:${type}`)
+        : type === "area-damage" ? statements.has("area-damage") : statements.has(`damage:type:${type}`) || statements.has(`item:trait:${type}`);
+    return reads(entry?.type) && !(entry?.exceptions ?? []).some(exception => reads(typeof exception === "string" ? exception : exception?.type));
+}
+
 /**
- * The damage after Extract Element, per instance: a resistance that applies is ignored, an immunity to the type becomes resistance equal to the
- * creature's level, weaknesses apply as usual. Null — PF2e's own handling — when the roll has no typed instances or has persistent ones.
+ * The damage after Extract Element, or null for PF2e's own handling — no applicable resistance and no immunity to the damage type, or a roll
+ * without typed instances, or with persistent ones. Per instance: applicable resistances are ignored, an immunity to its damage type becomes
+ * resistance equal to the creature's level, other immunities stand, and the highest applicable weakness applies (one that applies once, once).
  */
-export function extractedDamage(actor, roll) {
+export function extractedDamage(actor, roll, rollOptions = []) {
     const instances = roll?.instances;
     if (!Array.isArray(instances) || !instances.length || instances.some(instance => instance.persistent)) return null;
     const list = key => [...(actor.attributes?.[key] ?? actor.system?.attributes?.[key] ?? [])];
-    const physical = ["bludgeoning", "piercing", "slashing"];
-    const matches = (entry, type) => entry.type === type || entry.type === "all-damage" || (entry.type === "physical" && physical.includes(type));
     const level = Number(actor.level ?? actor.system?.details?.level?.value ?? 0);
-    const notes = [];
-    let total = 0;
-    for (const instance of instances) {
+    const rows = instances.map(instance => {
         const type = instance.type ?? "untyped";
-        let amount = Number(instance.total ?? 0);
-        const immune = list("immunities").find(entry => matches(entry, type));
-        const resisted = list("resistances").filter(entry => matches(entry, type));
-        if (immune) { const after = Math.max(0, amount - level); notes.push(`immunity to ${type} becomes resistance ${level} (${amount} → ${after})`); amount = after; }
-        else if (resisted.length) notes.push(`resistance ${resisted.map(entry => `${entry.type} ${entry.value}`).join(", ")} ignored`);
-        const weakness = list("weaknesses").filter(entry => matches(entry, type)).reduce((best, entry) => Math.max(best, Number(entry.value ?? 0)), 0);
-        if (weakness && amount > 0) { amount += weakness; notes.push(`weakness to ${type} ${weakness} applies`); }
+        const statements = instanceStatements(instance, rollOptions);
+        const immunities = list("immunities").filter(entry => iwrApplies(entry, statements));
+        return { type, amount: Number(instance.total ?? 0), statements, typeImmunity: immunities.find(entry => entry.type === type) ?? null,
+            otherImmunity: immunities.find(entry => entry.type !== type) ?? null, resisted: list("resistances").filter(entry => iwrApplies(entry, statements)) };
+    });
+    if (!rows.some(row => row.typeImmunity || row.resisted.length)) return null;
+    const notes = [];
+    const usedOnce = new Set();
+    let total = 0;
+    for (const row of rows) {
+        let amount = row.amount;
+        if (row.otherImmunity) { notes.push(`immune to ${row.type} (${row.otherImmunity.type}) — 0`); continue; }
+        if (row.typeImmunity) { const after = Math.max(0, amount - level); notes.push(`immunity to ${row.type} becomes resistance ${level} (${amount} → ${after})`); amount = after; }
+        else if (row.resisted.length) notes.push(`resistance ${row.resisted.map(entry => `${entry.type} ${entry.value}`).join(", ")} to ${row.type} ignored`);
+        if (amount > 0) {
+            const weak = list("weaknesses").filter(entry => iwrApplies(entry, row.statements) && !(entry.applyOnce && usedOnce.has(entry.type)))
+                .sort((a, b) => Number(b.value ?? 0) - Number(a.value ?? 0))[0];
+            if (weak) { if (weak.applyOnce || weak.type === "area-damage") usedOnce.add(weak.type); amount += Number(weak.value ?? 0); notes.push(`weakness ${weak.type} ${weak.value} applies`); }
+        }
         total += amount;
     }
     return { total, notes };
