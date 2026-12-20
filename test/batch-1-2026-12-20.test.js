@@ -88,3 +88,8 @@ t("Astra's second recheck: a hidden row from a write that half-landed counts for
     assert.deepEqual(out["recheck2:same"], { first: "failed", afterFail: ["same HiddenA"], second: "updated", counted: ["same HiddenA", "same Inside"], public: [] });
     assert.deepEqual(out["recheck2:restage"], { first: "failed", restage: "locked", second: "placed", made: 1, staged: 0, real: 0 });
 });
+
+t("a card from before listed ids: its ledger's rows are listed first, so a half-landed hidden row still counts for nothing", () => {
+    assert.deepEqual(out["legacy:1"], { first: "failed", second: "updated", counted: ["legacy1 HiddenA"] });
+    assert.deepEqual(out["legacy:2"], { first: "failed", second: "updated", counted: ["legacy2 HiddenA"] });
+});

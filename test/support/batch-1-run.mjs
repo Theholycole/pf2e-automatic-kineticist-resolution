@@ -385,4 +385,26 @@ for (const mode of ["normal", "immune", "excluded", "empty", "self", "immune bef
     out["recheck2:restage"] = { first: p1.status, restage: restage.status, second: p2.status, made: scene.made.length, staged: flag(c).stagedCreations[0].point.x, real: scene.regions.at(-1)?.shapes?.[0]?.x };
 }
 
+// Astra's pass on 3ab4a36, legacy cards (no listed ids): the ledger's rows as they stand are listed first; a new hidden row from a half-landed
+// write still counts for nothing (the veto on the listing itself, or on the card after it).
+{
+    for (const at of [1, 2]) {
+        const a = person(`legacy${at} HiddenA`); a.hidden = true;
+        const m = await open("Scorching Column", [a]);
+        delete messages.get(m.id).flags[ID].card.secretIds;
+        const r = put({ id: `legacy${at}`, uuid: `Scene.scene.Region.legacy${at}`, parent: scene, flags: {}, shapes: [{ x: 1, y: 2 }], testPoint: () => false });
+        onRegionCreated(r, {}, "gm"); globalThis[Symbol.for(`${ID}.regionsMade`)].get(r.uuid).at = Date.now() + 5;
+        const alt = put({ id: `legacy${at}alt`, uuid: `Scene.scene.Region.legacy${at}alt`, parent: scene, flags: {}, shapes: [{ x: 1, y: 2 }], testPoint: () => false });
+        onRegionCreated(alt, {}, "gm"); globalThis[Symbol.for(`${ID}.regionsMade`)].get(alt.uuid).at = Date.now() + 5;
+        const inside = person(`legacy${at} Inside`); inside.hidden = true;
+        let w = 0;
+        messages.get(m.id).veto = () => ++w === at;
+        const r1 = await op(m, "useRegion", { regionUuid: r.uuid, tokenUuids: [inside.uuid] });
+        messages.get(m.id).veto = null;
+        const r2 = await op(m, "useRegion", { regionUuid: alt.uuid, tokenUuids: [person(`legacy${at} Other`).uuid] });
+        const s = flag(m);
+        out[`legacy:${at}`] = { first: r1.status, second: r2.status, counted: messages.get(s.ledgerId).flags[ID].ledger.targets.filter(row => s.secretIds.includes(row.id)).map(row => row.name) };
+    }
+}
+
 console.log(JSON.stringify(out));

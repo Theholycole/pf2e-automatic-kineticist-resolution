@@ -309,13 +309,24 @@ function loadCard(messageId) {
     const state = stateOf(message);
     if (!state) return null;
     const ledger = ledgerOf(state);
+    const loadedIds = ledger.targets.map(row => row.id);
     return {
         message, state, ledger,
         // (A ledger the card names that isn't there: its hidden rows can't be read, so nothing is written over it.)
         ledgerLost: Boolean(state.ledgerId) && !game.messages.get(state.ledgerId),
         rows: () => [...state.targets, ...ledger.targets],
         row: id => state.targets.find(entry => entry.id === id) ?? ledger.targets.find(entry => entry.id === id) ?? null,
-        save: () => (Boolean(state.ledgerId) && !game.messages.get(state.ledgerId) ? Promise.resolve(false) : saveCard(message, state, ledger))
+        save: async () => {
+            if (Boolean(state.ledgerId) && !game.messages.get(state.ledgerId)) return false;
+            // (A card from before ids were listed: its ledger's rows as they stand are listed and checked first, before any new row joins.)
+            if (!Array.isArray(state.secretIds) && state.ledgerId) {
+                const listed = loadedIds;
+                await message.update({ [`flags.${MODULE_ID}.card.secretIds`]: listed }).catch(() => null);
+                const stored = (game.messages.get(message.id) ?? message).flags?.[MODULE_ID]?.card?.secretIds;
+                if (!Array.isArray(stored) || stable(stored) !== stable(listed)) return false;
+            }
+            return saveCard(message, state, ledger);
+        }
     };
 }
 
