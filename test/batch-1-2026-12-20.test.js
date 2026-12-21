@@ -93,3 +93,7 @@ t("a card from before listed ids: its ledger's rows are listed first, so a half-
     assert.deepEqual(out["legacy:1"], { first: "failed", second: "updated", counted: ["legacy1 HiddenA"] });
     assert.deepEqual(out["legacy:2"], { first: "failed", second: "updated", counted: ["legacy2 HiddenA"] });
 });
+
+t("UI sweep 12-21: a partly applied card excludes only a row nothing reached; Apply then finishes", () => {
+    assert.deepEqual(out["ui:partialExclude"], { first: "partial", touched: "locked", fresh: "updated", second: "applied", hp: [40, 50], excluded: [false, true] });
+});

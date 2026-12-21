@@ -563,7 +563,7 @@ const OPS = {
         const row = card.row(targetId);
         if (!row) return { status: "locked" };
         // (Being applied: only the GM's exclusion of a row nothing has reached yet.)
-        if (card.state.status !== "open" && (Object.keys(patch).some(key => key !== "excluded") || row.applied)) return { status: "locked" };
+        if (card.state.status !== "open" && (Object.keys(patch).some(key => key !== "excluded") || !untouched(card.state, row) || card.state.status !== "partial")) return { status: "locked" };
         Object.assign(row, patch);
         if ("excluded" in patch && !patch.excluded) delete row.problem;
         return { status: (await card.save()) ? "updated" : "failed" };
@@ -804,6 +804,14 @@ async function documentsFor(rows, sceneId = null) {
 }
 
 // (Changes keyed by what they do and to whom, so a retry finds each one's record: "damage:<row>:0".)
+// (UI sweep 12-21: a row nothing has reached — no change recorded for it, none pending or uncertain: the one a partly applied card may exclude.)
+const rowKey = (key, id) => key.split(":")[1] === id;
+function untouched(state, row) {
+    if (row.applied) return false;
+    const keys = [...Object.keys(state.receipts ?? {}).filter(key => state.receipts[key]), ...(state.uncertain ?? []), ...(state.pending ? [state.pending] : [])];
+    return !keys.some(key => rowKey(String(key), row.id));
+}
+
 function keyChanges(changes) {
     const seen = new Map();
     return changes.map(change => {
@@ -1189,20 +1197,22 @@ function targetsHTML(state, { owner, locked, noRolls = false }) {
     // (Lightning Rod and Liberating Dive read PF2e's own blast: no attack button here.)
     const rollable = Boolean(plan.resolution.attack || plan.resolution.blast?.elements || plan.resolution.check);
     const rows = state.targets.map((target, index) => {
-        const canRoll = !locked && !noRolls && rollable && (attack ? owner : canRollFor(target.actorUuid));
+        const canRoll = !locked && !target.excluded && !noRolls && rollable && (attack ? owner : canRollFor(target.actorUuid));
+        // (UI sweep 12-21: a partly applied card — Exclude, or Include back, for a row nothing has reached, as the GM's warning says.)
+        const mayExclude = game.user.isGM && (!locked || (state.status === "partial" && untouched(state, target)));
         const decisions = targetDecisions(plan, target);
         const degree = target.degree ? `<strong>${(attack ? ATTACK_LABEL : DEGREE_LABEL)[target.degree]}</strong> (${target.total ?? "?"})` : "";
         return `<li data-target="${target.id}" class="${target.excluded ? "excluded" : ""}">
             <img src="${escapeHTML(target.img)}" width="24" height="24"> ${escapeHTML(target.name)}${target.secret ? " <em>(hidden: GM only)</em>" : ""} ${degree}${target.problem && game.user.isGM ? ` <em>(${escapeHTML(target.problem)})</em>` : ""}${target.applied ? " ✓" : ""}
             ${canRoll && !target.degree ? `<button type="button" data-kin="${attack ? "roll-attack" : "roll-save"}" data-index="${index}">${attack ? "Attack" : "Save"}</button>` : ""}
             ${decisions.map(decision => `<label title="${escapeHTML(decision.question)}"><input type="checkbox" data-kin="answer" data-id="${decision.id}" ${(state.answers[decision.id] ?? decision.default) ? "checked" : ""} ${locked || !game.user.isGM ? "disabled" : ""}> ${escapeHTML(shortQuestion(decision.question))}</label>`).join("")}
-            ${!locked && game.user.isGM ? `<button type="button" data-kin="toggle-target" data-index="${index}" title="Exclude or include">${target.excluded ? "Include" : "Exclude"}</button>` : ""}
+            ${mayExclude ? `<button type="button" data-kin="toggle-target" data-index="${index}" title="Exclude or include">${target.excluded ? "Include" : "Exclude"}</button>` : ""}
             ${!locked && game.user.isGM && !noRolls ? `<select data-kin="set-degree" data-index="${index}"><option value="">(set)</option>${DEGREES.map(degree => `<option value="${degree}" ${target.degree === degree ? "selected" : ""}>${(attack ? ATTACK_LABEL : DEGREE_LABEL)[degree]}</option>`).join("")}</select>` : ""}
         </li>`;
     }).join("");
     const who = { area: "Creatures in the area", "passed-through": "Creatures passed through", trigger: "The triggering creature", targets: "Targets", aura: "Creatures in your kinetic aura", chosen: "Chosen creatures" }[plan.targeting.who] ?? "Targets";
     return `<div class="pf2e-kin-targets"><p>${escapeHTML(who)}${targetLimit(plan) ? ` (up to ${targetLimit(plan)})` : ""}: ${!locked && (owner || game.user.isGM) ? `<button type="button" data-kin="add-targets">Add current targets</button>` : ""}
-        ${!locked && game.user.isGM && !noRolls && state.targets.some(t => !t.degree && !t.excluded) && !attack ? `<button type="button" data-kin="roll-all">Roll all saves</button>` : ""}</p><ul>${rows || "<li><em>Target the creatures, then “Add current targets”.</em></li>"}</ul></div>`;
+        ${!locked && game.user.isGM && !noRolls && state.targets.some(t => !t.degree && !t.excluded) && !attack ? `<button type="button" data-kin="roll-all">Roll all saves</button>` : ""}</p><ul>${rows || (locked ? "" : owner || game.user.isGM ? "<li><em>Target the creatures, then “Add current targets”.</em></li>" : "<li><em>Waiting for the GM or the kineticist's player to choose targets.</em></li>")}</ul></div>`;
 }
 
 const shortQuestion = question => question.replace(/^Is the (?:creature|target) /, "").replace(/\?$/, "?");

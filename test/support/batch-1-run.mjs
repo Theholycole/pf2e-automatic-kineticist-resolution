@@ -268,6 +268,22 @@ for (const mode of ["normal", "immune", "excluded", "empty", "self", "immune bef
         out[`hold:${kind}`] = { first: r.status, second: r2.status, hp: [t.actor.hp, b.actor.hp], publicName: kind === "hide" || kind === "lost" ? JSON.stringify(messages.get(m.id).flags).includes(t.name) : null,
             damageWhispers: [...messages.values()].slice(k).filter(x => x.flags?.pf2e?.damageTaken).map(x => x.whisper?.length ?? 0), gmNote: [...messages.values()].slice(k).some(x => /ledger message is gone/.test(x.content ?? "")) };
     }
+    // (UI sweep 12-21: Flying Flame's second target refuses its damage — the partly applied card lets the GM exclude that untouched row, not the
+    // one already hit; Apply then finishes.)
+    {
+        const t = person("partial Hit"), b = person("partial Refused");
+        const m = await open("Flying Flame", [t, b]);
+        ready(m);
+        const orig = b.actor.applyDamage.bind(b.actor);
+        b.actor.applyDamage = async () => { throw new Error("refused"); };
+        const first = await op(m, "apply");
+        const rows = flag(m).targets;
+        const touched = (await op(m, "target", { targetId: rows[0].id, patch: { excluded: true } })).status;
+        const fresh = (await op(m, "target", { targetId: rows[1].id, patch: { excluded: true } })).status;
+        b.actor.applyDamage = orig;
+        const second = await op(m, "apply");
+        out["ui:partialExclude"] = { first: first.status, touched, fresh, second: second.status, hp: [t.actor.hp, b.actor.hp], excluded: flag(m).targets.map(row => Boolean(row.excluded)) };
+    }
     for (const kind of ["pair", "failed"]) {
         const t = person(`${kind} Patient`), b = person(`${kind} Extra`);
         const m = await open("Ocean's Balm", kind === "pair" ? [t, b] : [t]);
