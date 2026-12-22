@@ -13,6 +13,8 @@ import { addItemButtons } from "./items.js";
 import { aliasRulesForBlasts } from "../src/core/impulse-as.js";
 import { countsAsEnabled } from "./card.js";
 import { resolveSave, resolveAttack, resolveHealing } from "../src/core/resolve.js";
+import { isNewTurn, forgetCombat } from "./turn-gate.js";
+import { readMove } from "./move-path.js";
 
 Hooks.once("init", () => {
     game.settings.register(MODULE_ID, "resolveButton", {
@@ -125,15 +127,24 @@ Hooks.on("deleteItem", item => {
 
 // ---------------------------------------------------------------- turns and movement (cheap unless something of the module's is on the scene)
 
-Hooks.on("updateCombat", (combat, changes) => {
-    if (!isActiveGM() || !("turn" in changes || "round" in changes)) return;
+Hooks.on("updateCombat", (combat, changes, options) => {
+    // (A turn stepped back to, or played already, starts nothing again.)
+    if (!isNewTurn(combat, changes, options) || !isActiveGM()) return;
     if (game.settings.get(MODULE_ID, "auraTriggers")) void aura.onTurnChange(combat, changes).catch(error => notifyError("Aura triggers", error));
     void triggers.onTurnChange(combat, changes).catch(error => notifyError("Lingering impulses", error));
 });
 Hooks.on("preUpdateToken", (token, changes, options) => triggers.onPreUpdateToken(token, changes, options));
+Hooks.on("deleteCombat", combat => forgetCombat(combat));
+// (A move, with the path it took. A change of floor alone isn't one: updateToken has it.)
+Hooks.on("moveToken", (token, movement, operation) => {
+    if (!isActiveGM()) return;
+    const move = readMove(token, movement, operation, MODULE_ID);
+    if (!move) return;
+    void triggers.onTokenMoved(token, move.changes, move.options, move.path).catch(error => notifyError("A lingering area", error));
+    if (game.settings.get(MODULE_ID, "auraTriggers")) void aura.onTokenMove(token, move.changes, move.options, move.path).catch(error => notifyError("Aura triggers", error));
+});
 Hooks.on("updateToken", (token, changes, options) => {
-    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes || "level" in changes)) return;
-    void triggers.onTokenMoved(token, changes, options).catch(error => notifyError("A lingering area", error));
+    if (!isActiveGM() || !("level" in changes) || "x" in changes || "y" in changes || "elevation" in changes) return;
     if (game.settings.get(MODULE_ID, "auraTriggers")) void aura.onTokenMove(token, changes, options).catch(error => notifyError("Aura triggers", error));
 });
 

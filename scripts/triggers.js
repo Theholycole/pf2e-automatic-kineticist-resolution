@@ -9,10 +9,13 @@
 import { MODULE_ID, escapeHTML, isActiveGM, notifyError, componentsFormula, DamageRollClass, classDC, degreeKey } from "./utils.js";
 import { trackersOf } from "./tracker.js";
 import { applyChanges } from "./apply.js";
+import { once } from "./once.js";
+import { straightPath } from "./move-path.js";
 
 const gmIds = () => ChatMessage.getWhisperRecipients("GM").map(user => user.id);
 const ourRegions = scene => (scene?.regions ?? []).filter(region => region.flags?.[MODULE_ID]?.instance && region.flags[MODULE_ID].terrain);
 const centreOf = (token, x = token.x, y = token.y) => ({ x: x + token.width * token.parent.grid.size / 2, y: y + token.height * token.parent.grid.size / 2, elevation: token.elevation ?? 0 });
+const centreAt = (token, at) => ({ ...centreOf(token, at.x, at.y), elevation: at.elevation ?? token.elevation ?? 0 });
 const inRegion = (region, point) => { try { return Boolean(region.testPoint(point)); } catch (_) { return false; } };
 
 // ---------------------------------------------------------------- movement
@@ -23,23 +26,27 @@ export function onPreUpdateToken(token, changes, options) {
     options[MODULE_ID] = { ...(options[MODULE_ID] ?? {}), from: { x: token.x, y: token.y, elevation: token.elevation ?? 0, level: token.level ?? null } };
 }
 
-export async function onTokenMoved(token, changes, options) {
-    if (!isActiveGM() || !("x" in changes || "y" in changes) || options?.[MODULE_ID]?.forcedMovement) return;
+/** A token moved: `path` is every position it passed (scripts/move-path.js); without one, the straight line from its start. */
+export async function onTokenMoved(token, changes, options, path = null) {
+    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes) || options?.[MODULE_ID]?.forcedMovement) return;
     const regions = ourRegions(token.parent);
     const effects = token.actor?.itemTypes?.effect?.filter(effect => effect.flags?.[MODULE_ID]?.areaBound) ?? [];
     if (!regions.length && !effects.length) return;
     const from = options?.[MODULE_ID]?.from ?? null;
     // (Foundry 14 animates a move: when this hook runs the document can still hold the old position — the destination is in the changes.)
-    const to = { x: changes.x ?? token.x, y: changes.y ?? token.y };
+    const to = { x: changes.x ?? token.x, y: changes.y ?? token.y, elevation: changes.elevation ?? token.elevation ?? 0 };
     // (Conditions that last while it's in the area: gone once it's out.)
     for (const effect of effects) {
         const region = typeof effect.flags[MODULE_ID].areaBound === "string" ? fromUuidSync(effect.flags[MODULE_ID].areaBound) : null;
-        if (region && !inRegion(region, centreOf(token, to.x, to.y))) await effect.delete().catch(() => null);
+        if (region && !inRegion(region, centreAt(token, to))) await effect.delete().catch(() => null);
     }
+    // (A move taken back crosses nothing.)
+    if (options?.[MODULE_ID]?.undone) return;
+    const positions = path ?? straightPath(from ?? to, to, token.parent.grid.size);
     for (const region of regions) {
         const terrain = region.flags[MODULE_ID].terrain;
         if (!terrain.hazardous && !terrain.inArea) continue;
-        const squares = squaresEntered(token, region, from, to);
+        const squares = squaresEntered(token, region, positions);
         if (!squares) continue;
         const formula = terrain.hazard ? componentsFormula(terrain.hazard) : null;
         if (terrain.hazardous && formula) await laterCard(region, token, `moved into ${squares} square${squares === 1 ? "" : "s"} of hazardous terrain`, { damage: terrain.hazard, times: squares });
@@ -47,16 +54,15 @@ export async function onTokenMoved(token, changes, options) {
     }
 }
 
-/** The squares of a straight move from → to that lie in a Region and weren't in it at the start. */
-function squaresEntered(token, region, from, to = { x: token.x, y: token.y }) {
-    const size = token.parent.grid.size;
-    const start = from ?? to;
-    const steps = Math.max(Math.abs(to.x - start.x), Math.abs(to.y - start.y)) / size;
-    if (!steps) return inRegion(region, centreOf(token, to.x, to.y)) && !from ? 1 : 0;
+/** The squares of a move that lie in a Region: every step across the floor into or inside it, and a climb or drop into it from outside. */
+function squaresEntered(token, region, positions) {
     let count = 0;
-    for (let i = 1; i <= Math.round(steps); i++) {
-        const x = start.x + (to.x - start.x) * i / steps, y = start.y + (to.y - start.y) * i / steps;
-        if (inRegion(region, centreOf(token, x, y))) count++;
+    let was = positions.length ? inRegion(region, centreAt(token, positions[0])) : false;
+    for (let i = 1; i < positions.length; i++) {
+        const [before, at] = [positions[i - 1], positions[i]];
+        const now = inRegion(region, centreAt(token, at));
+        if (now && (!was || before.x !== at.x || before.y !== at.y)) count++;
+        was = now;
     }
     return count;
 }
@@ -110,8 +116,8 @@ export function renderLaterCard(message, html) {
     element.className = "pf2e-kin-later";
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : `<button type="button" data-kin="later-apply">${data.save ? "Roll save and apply" : "Apply"}</button> <button type="button" data-kin="later-skip">Skip</button>`;
     root.appendChild(element);
-    element.querySelector('[data-kin="later-apply"]')?.addEventListener("click", () => runLater(message).catch(error => notifyError("Lingering area", error)));
-    element.querySelector('[data-kin="later-skip"]')?.addEventListener("click", () => message.update({ [`flags.${MODULE_ID}.later.status`]: "Skipped." }));
+    element.querySelector('[data-kin="later-apply"]')?.addEventListener("click", () => once(`later:${message.id}`, () => runLater(message)).catch(error => notifyError("Lingering area", error)));
+    element.querySelector('[data-kin="later-skip"]')?.addEventListener("click", () => once(`later:${message.id}`, async () => { if (message.flags[MODULE_ID].later.status === "open") await message.update({ [`flags.${MODULE_ID}.later.status`]: "Skipped." }); }));
 }
 
 /** The kineticist whose impulse made a Region (its tracker's actor). */
@@ -124,6 +130,7 @@ function sourceOf(instance) {
 
 async function runLater(message) {
     const data = message.flags[MODULE_ID].later;
+    if (data.status !== "open") return;
     const token = await fromUuid(data.tokenUuid);
     const source = sourceOf(data.instance);
     if (!token?.actor) throw new Error("The creature is gone.");
@@ -182,7 +189,8 @@ export function renderFollowUpCard(message, html) {
     element.className = "pf2e-kin-followup";
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : `<button type="button" data-kin="obeyed">It obeyed: the sigil vanishes</button> <button type="button" data-kin="ignite">It didn't: the sigil ignites</button>`;
     root.appendChild(element);
-    const finish = async ignite => {
+    const finish = ignite => once(`follow-up:${message.id}`, async () => {
+        if (message.flags[MODULE_ID].followUpCard.status !== "open") return;
         const token = await fromUuid(data.tokenUuid);
         const effect = await fromUuid(data.effectUuid).catch(() => null);
         let log = [];
@@ -193,7 +201,7 @@ export function renderFollowUpCard(message, html) {
         }
         if (effect) await effect.delete().catch(() => null);
         await message.update({ [`flags.${MODULE_ID}.followUpCard.status`]: ignite ? `Ignited: ${log.join("; ")}` : "Obeyed: the sigil vanishes." });
-    };
+    });
     element.querySelector('[data-kin="obeyed"]')?.addEventListener("click", () => finish(false).catch(error => notifyError("Follow-up", error)));
     element.querySelector('[data-kin="ignite"]')?.addEventListener("click", () => finish(true).catch(error => notifyError("Follow-up", error)));
 }

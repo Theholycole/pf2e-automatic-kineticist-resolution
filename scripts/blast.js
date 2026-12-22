@@ -7,6 +7,7 @@
 import { MODULE_ID, escapeHTML, isActiveGM, notifyError, degreeKey, DamageRollClass, classDC, tokenOf } from "./utils.js";
 import { criticalBlastJunctions, splitTwoElements, blastProfile, ELEMENTS } from "../src/core/kineticist.js";
 import { applyChanges } from "./apply.js";
+import { once } from "./once.js";
 
 const ATTACK_LABEL = { criticalSuccess: "Critical Hit", success: "Hit", failure: "Miss", criticalFailure: "Critical Miss" };
 
@@ -174,8 +175,9 @@ export function renderCritJunctionCard(message, html) {
     element.className = "pf2e-kin-crit";
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : data.offers.map((offer, index) => `<button type="button" data-index="${index}">Apply: ${escapeHTML(offer.element)}</button>`).join("");
     root.appendChild(element);
-    element.querySelectorAll("button").forEach(node => node.addEventListener("click", async () => {
+    element.querySelectorAll("button").forEach(node => node.addEventListener("click", () => once(`crit:${message.id}`, async () => {
         try {
+            if (message.flags[MODULE_ID].critJunction.status !== "open") return;
             const offer = data.offers[Number(node.dataset.index)];
             const actor = await fromUuid(data.actorUuid);
             const token = data.targetTokenUuid ? await fromUuid(data.targetTokenUuid) : null;
@@ -183,7 +185,7 @@ export function renderCritJunctionCard(message, html) {
             const log = await applyChanges([offer.change], { sourceActor: actor, sourceToken: tokenOf(actor), item: null, plan: { source: { name: "Critical blast junction" }, level: actor.level, traits: [] }, targets, instanceId: null });
             await message.update({ [`flags.${MODULE_ID}.critJunction.status`]: `Applied: ${log.join("; ")}` });
         } catch (error) { notifyError("Critical blast junction", error); }
-    }));
+    })));
 }
 
 /** An infusion used (its feat's chat card): arm the next blast. */
