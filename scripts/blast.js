@@ -7,7 +7,7 @@
 import { MODULE_ID, escapeHTML, isActiveGM, notifyError, degreeKey, DamageRollClass, classDC, tokenOf } from "./utils.js";
 import { criticalBlastJunctions, splitTwoElements, blastProfile, ELEMENTS } from "../src/core/kineticist.js";
 import { applyChanges } from "./apply.js";
-import { pressOnGM, registerPress } from "./once.js";
+import { pressOnGM, registerPress, unsurePress } from "./once.js";
 
 const ATTACK_LABEL = { criticalSuccess: "Critical Hit", success: "Hit", failure: "Miss", criticalFailure: "Critical Miss" };
 
@@ -173,6 +173,7 @@ export function renderCritJunctionCard(message, html) {
     root.querySelector(".pf2e-kin-crit")?.remove();
     const element = document.createElement("div");
     element.className = "pf2e-kin-crit";
+    if (data.status === "open" && unsurePress(message, element, root)) return;
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : data.offers.map((offer, index) => `<button type="button" data-index="${index}">Apply: ${escapeHTML(offer.element)}</button>`).join("");
     root.appendChild(element);
     element.querySelectorAll("button").forEach(node => node.addEventListener("click", () => pressOnGM("crit", message, { index: Number(node.dataset.index) }).catch(error => notifyError("Critical blast junction", error))));

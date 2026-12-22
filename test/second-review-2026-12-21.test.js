@@ -33,7 +33,7 @@ const token = { id: "t", uuid: "Token.t", name: "Goblin", actor, x: 0, y: 0, wid
 scene.tokens = Object.assign([token], { get: () => token });
 globalThis.fromUuid = async uuid => (await null, uuid === "Token.t" ? token : uuid === "Actor.a" ? actor : null);
 globalThis.fromUuidSync = uuid => (uuid === "Token.t" ? token : actor);
-const card = (kind, data) => ({ id: `${kind}${Math.random()}`, speaker: { alias: "x" }, flags: { [MOD]: { [kind]: data } }, async update(changes) { await null; for (const [path, value] of Object.entries(changes)) this.flags[MOD][kind][path.split(".").at(-1)] = value; } });
+const card = (kind, data) => ({ id: `${kind}${Math.random()}`, speaker: { alias: "x" }, flags: { [MOD]: { [kind]: data } }, async update(changes) { await null; if (this.veto?.(changes)) return null; for (const [path, value] of Object.entries(changes)) { const keys = path.split(".").slice(1); let at = this.flags; for (const key of keys.slice(0, -1)) at = at[key] ??= {}; at[keys.at(-1)] = value; } return this; } });
 const fire = [{ formula: "2d6", type: "fire", category: null }];
 
 await import("../scripts/main.js");
@@ -149,4 +149,40 @@ test("two GMs pressing one aura trigger: the other GM's press goes to the active
     assert.equal(rolls, 1);
     assert.match(message.flags[MOD].trigger.status, /^applied/);
     Object.assign(game, saved);
+});
+
+// (Astra's 12-22 recheck: the first "applied" status vetoed — the damage dealt, the card still open. A second press doesn't deal it again;
+// the card reads "check by hand" until a GM marks it done or reopens it.)
+test("an aura trigger whose applied status is vetoed: no second run; the GM marks it done or reopens it", async () => {
+    const message = card("trigger", { holderTokenUuid: "Token.t", effectUuid: "Gone", trigger: { damage: fire, save: { statistic: "reflex" } }, targetTokenUuid: "Token.t", status: "open" });
+    let vetoes = 1;
+    message.veto = (changes) => Object.keys(changes).some((path) => path.endsWith("trigger.status")) && vetoes-- > 0;
+    let rolls = 0;
+    actor.saves = { reflex: { roll: async () => { rolls++; return { degreeOfSuccess: 1 }; } } };
+    aura.renderTriggerCard(message, html);
+    await buttons['[data-kin="trigger-save"]']();
+    await settle();
+    assert.equal(rolls, 1);
+    assert.equal(message.flags[MOD].trigger.status, "open");
+    assert.ok(message.flags[MOD].press, "the reservation kept");
+    const errors = [];
+    const notify = ui.notifications.error;
+    ui.notifications.error = (text) => errors.push(text);
+    await buttons['[data-kin="trigger-save"]']();
+    await settle();
+    ui.notifications.error = notify;
+    assert.equal(rolls, 1, "no second save, no second damage");
+    assert.match(errors.join(" "), /check by hand/);
+    message.flags[MOD].press.at = 0;
+    const element = { innerHTML: "", querySelector: (selector) => ({ addEventListener: (_, fn) => (buttons[selector] = fn) }) };
+    const { unsurePress } = await import("../scripts/once.js");
+    assert.equal(unsurePress(message, element, { appendChild() {} }), true);
+    assert.match(element.innerHTML, /may or may not have applied/);
+    await buttons['[data-kin="press-reopen"]']();
+    await settle();
+    assert.equal(message.flags[MOD].press, null);
+    await buttons['[data-kin="trigger-save"]']();
+    await settle();
+    assert.equal(rolls, 2, "reopened by the GM: run again, on purpose");
+    assert.match(message.flags[MOD].trigger.status, /^applied/);
 });

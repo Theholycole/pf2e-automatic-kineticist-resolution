@@ -25,11 +25,55 @@ export function pressOnGM(kind, message, payload = {}) {
     ui.notifications?.info?.(`Sent to ${gm.name}, the active GM.`);
     return Promise.resolve(undefined);
 }
+// (Astra's 12-22 recheck: a press reserved on the card — flags.<module>.press, written and read back — before anything changes, and let go
+// once the card's status says what happened. A press whose status never landed — vetoed, an error part-way — leaves the reservation: the
+// card reads "check by hand", and no press runs again until a GM marks it done or reopens it.)
+const FLAGS = { trigger: "trigger", later: "later", "follow-up": "followUpCard", crit: "critJunction" };
+const MODULE = "pf2e-automatic-kineticist-resolution";
+const latest = (message) => game.messages?.get?.(message.id) ?? message;
 export async function runPress(kind, target, payload, userId) {
     const run = handlers.get(kind);
     const message = typeof target === "string" ? game.messages?.get?.(target) : target;
     if (!run || !message) return undefined;
-    return once(`${kind}:${message.id}`, () => run(message, payload ?? {}, userId));
+    if (kind === "settle") return once(`settle:${message.id}`, () => settlePress(message, payload ?? {}));
+    return once(`${kind}:${message.id}`, async () => {
+        const flag = FLAGS[kind];
+        const card = latest(message);
+        if (card.flags?.[MODULE]?.[flag]?.status !== "open") return undefined;
+        if (card.flags?.[MODULE]?.press) throw new Error("an earlier press may have applied: check by hand, then Mark done or Reopen on the card");
+        const id = foundry.utils?.randomID?.() ?? Math.random().toString(36).slice(2);
+        await Promise.resolve(card.update({ [`flags.${MODULE}.press`]: { kind, id, at: Date.now() } })).catch(() => null);
+        if (latest(message).flags?.[MODULE]?.press?.id !== id) throw new Error("the card couldn't be reserved, so nothing was applied");
+        let threw = null;
+        try { return await run(card, payload ?? {}, userId); }
+        catch (error) { threw = error; throw error; }
+        finally {
+            const now = latest(message);
+            // (Its status written — applied, skipped —, or an error that says nothing was applied: the reservation let go. Else it stays.)
+            if (now.flags?.[MODULE]?.[flag]?.status !== "open" || threw?.nothingApplied) await Promise.resolve(now.update({ [`flags.${MODULE}.press`]: null })).catch(() => null);
+        }
+    });
+}
+registerPress("settle", () => undefined);
+async function settlePress(message, { how }) {
+    const card = latest(message);
+    const press = card.flags?.[MODULE]?.press;
+    if (!press) return;
+    const flag = FLAGS[press.kind];
+    if (how === "done") await card.update({ [`flags.${MODULE}.${flag}.status`]: "Marked done by the GM", [`flags.${MODULE}.press`]: null });
+    else if (how === "reopen") await card.update({ [`flags.${MODULE}.press`]: null });
+}
+/** A card with a press that may or may not have applied: its "check by hand" line and the GM's two buttons, in place of its own. → true when shown. */
+export function unsurePress(message, element, root) {
+    const press = message.flags?.[MODULE]?.press;
+    const flag = press ? FLAGS[press.kind] : null;
+    if (!press || message.flags?.[MODULE]?.[flag]?.status !== "open") return false;
+    if (Date.now() - Number(press.at) < 30000) { element.innerHTML = "<p><em>Applying…</em></p>"; root.appendChild(element); return true; }
+    element.innerHTML = `<p><em>An earlier press may or may not have applied: check HP and effects by hand.</em></p>${game.user.isGM ? '<button type="button" data-kin="press-done">It applied: mark done</button> <button type="button" data-kin="press-reopen">It didn\'t: reopen</button>' : ""}`;
+    root.appendChild(element);
+    element.querySelector('[data-kin="press-done"]')?.addEventListener("click", () => pressOnGM("settle", message, { how: "done" }).catch((error) => ui.notifications?.error?.(error.message)));
+    element.querySelector('[data-kin="press-reopen"]')?.addEventListener("click", () => pressOnGM("settle", message, { how: "reopen" }).catch((error) => ui.notifications?.error?.(error.message)));
+    return true;
 }
 export function onPressSocket(data, senderId) {
     if (data?.type !== "press" || game.users?.activeGM?.id !== game.user.id) return;

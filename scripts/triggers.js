@@ -9,7 +9,7 @@
 import { MODULE_ID, escapeHTML, isActiveGM, notifyError, componentsFormula, DamageRollClass, classDC, degreeKey } from "./utils.js";
 import { trackersOf } from "./tracker.js";
 import { applyChanges } from "./apply.js";
-import { pressOnGM, registerPress } from "./once.js";
+import { pressOnGM, registerPress, unsurePress } from "./once.js";
 import { straightPath } from "./move-path.js";
 
 const gmIds = () => ChatMessage.getWhisperRecipients("GM").map(user => user.id);
@@ -114,6 +114,7 @@ export function renderLaterCard(message, html) {
     root.querySelector(".pf2e-kin-later")?.remove();
     const element = document.createElement("div");
     element.className = "pf2e-kin-later";
+    if (data.status === "open" && unsurePress(message, element, root)) return;
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : `<button type="button" data-kin="later-apply">${data.save ? "Roll save and apply" : "Apply"}</button> <button type="button" data-kin="later-skip">Skip</button>`;
     root.appendChild(element);
     element.querySelector('[data-kin="later-apply"]')?.addEventListener("click", () => pressOnGM("later", message, {}).catch(error => notifyError("Lingering area", error)));
@@ -133,13 +134,13 @@ async function runLater(message) {
     if (data.status !== "open") return;
     const token = await fromUuid(data.tokenUuid);
     const source = sourceOf(data.instance);
-    if (!token?.actor) throw new Error("The creature is gone.");
+    if (!token?.actor) throw Object.assign(new Error("The creature is gone."), { nothingApplied: true });
     let degree = "failure";
     if (data.save) {
         const roll = await (token.actor.saves?.[data.save.statistic] ?? token.actor.getStatistic(data.save.statistic))?.roll({ dc: { value: classDC(source) ?? 10 }, origin: source ?? undefined, extraRollOptions: ["item:trait:impulse", "area-effect"], createMessage: true, skipDialog: true });
         degree = degreeKey(roll?.degreeOfSuccess);
         // (No roll — a closed dialog —: nothing applied, the card stays open. Suite review 12-20.)
-        if (!degree) throw new Error("the save wasn't rolled; nothing was applied");
+        if (!degree) throw Object.assign(new Error("the save wasn't rolled; nothing was applied"), { nothingApplied: true });
     }
     const multiplier = data.save?.basic ? { criticalSuccess: 0, success: 0.5, failure: 1, criticalFailure: 2 }[degree] : data.save ? (["failure", "criticalFailure"].includes(degree) ? 1 : 0) : 1;
     const changes = [];
@@ -187,6 +188,7 @@ export function renderFollowUpCard(message, html) {
     root.querySelector(".pf2e-kin-followup")?.remove();
     const element = document.createElement("div");
     element.className = "pf2e-kin-followup";
+    if (data.status === "open" && unsurePress(message, element, root)) return;
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : `<button type="button" data-kin="obeyed">It obeyed: the sigil vanishes</button> <button type="button" data-kin="ignite">It didn't: the sigil ignites</button>`;
     root.appendChild(element);
     const finish = ignite => pressOnGM("follow-up", message, { ignite: Boolean(ignite) });

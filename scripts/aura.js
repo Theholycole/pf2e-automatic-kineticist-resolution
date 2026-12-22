@@ -8,7 +8,7 @@ import { isStanceEffect, isImpulseStance, KINETIC_AURA_UUID } from "../src/core/
 import { resolveAuraTrigger } from "../src/core/resolve.js";
 import { applyChanges, createEffect } from "./apply.js";
 import { trackersOf } from "./tracker.js";
-import { pressOnGM, registerPress } from "./once.js";
+import { pressOnGM, registerPress, unsurePress } from "./once.js";
 
 import { noticeImmunity } from "./immunity-notice.js";
 // (Alchemists+ Chrysopoet: a rendered transmutation circle is "the area of your kinetic aura" and ends when an overflow impulse is used.)
@@ -192,6 +192,7 @@ export function renderTriggerCard(message, html) {
     const element = document.createElement("div");
     element.className = "pf2e-kin-trigger";
     if (data.status !== "open") { element.innerHTML = `<p><em>${escapeHTML(data.status)}.</em></p>`; root.appendChild(element); return; }
+    if (unsurePress(message, element, root)) return;
     if (!game.user.isGM) return;
     const targets = data.targetTokenUuid ? [data.targetTokenUuid] : null;
     const alternative = data.trigger.save?.alternative;
@@ -232,7 +233,7 @@ export async function runTrigger(message, { save, targets = null, statistic: cho
             const dc = (classDC(holder) ?? 10) + Number(trigger.save.adjustment ?? 0);
             const roll = await statistic?.roll({ dc: { value: dc }, origin: holder, extraRollOptions: ["item:trait:impulse"], createMessage: true, skipDialog: true });
             degree = degreeKey(roll?.degreeOfSuccess);
-            if (!degree) throw new Error(`${token.name}'s save wasn't rolled; nothing was applied`);
+            if (!degree) throw Object.assign(new Error(`${token.name}'s save wasn't rolled; nothing was applied`), { nothingApplied: true });
         }
         degrees.set(token, degree);
     }
