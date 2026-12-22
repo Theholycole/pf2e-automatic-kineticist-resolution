@@ -20,13 +20,15 @@ function judge(combat, options) {
     played.set(combat.id, record);
     const who = combat.combatant?.id ?? null;
     const current = `${combat.round}:${who}`;
-    const key = `${combat.round}:${combat.turn}:${who}`;
+    // (Astra's 12-22 recheck 5: a turn is its round and its combatant — a combatant holds one place in the order —, not its index, which
+    // shifts when one before it leaves: A, B, C played, back to B, A removed, forward to C was C's turn "again".)
+    const key = `${combat.round}:${who}`;
     const same = record.current === current;
     record.current = current;
     const seen = record.turns.has(key);
     // (Stepped back: the turn left was begun, even if this client loaded after it.)
     const left = combat.previous;
-    if (options?.direction === -1 && left?.combatantId) record.turns.add(`${left.round}:${left.turn}:${left.combatantId}`);
+    if (options?.direction === -1 && left?.combatantId) record.turns.add(`${left.round}:${left.combatantId}`);
     record.turns.add(key);
     return options?.direction !== -1 && !same && !seen;
 }

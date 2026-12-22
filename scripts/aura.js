@@ -8,7 +8,7 @@ import { isStanceEffect, isImpulseStance, KINETIC_AURA_UUID } from "../src/core/
 import { resolveAuraTrigger } from "../src/core/resolve.js";
 import { applyChanges, createEffect } from "./apply.js";
 import { trackersOf } from "./tracker.js";
-import { once } from "./once.js";
+import { pressOnGM, registerPress } from "./once.js";
 
 import { noticeImmunity } from "./immunity-notice.js";
 // (Alchemists+ Chrysopoet: a rendered transmutation circle is "the area of your kinetic aura" and ends when an overflow impulse is used.)
@@ -195,18 +195,22 @@ export function renderTriggerCard(message, html) {
     if (!game.user.isGM) return;
     const targets = data.targetTokenUuid ? [data.targetTokenUuid] : null;
     const alternative = data.trigger.save?.alternative;
-    const press = task => once(`trigger:${message.id}`, task);
+    const press = payload => pressOnGM("trigger", message, payload);
     element.innerHTML = `${data.trigger.save ? `<button type="button" data-kin="trigger-save">Roll ${escapeHTML(label(data.trigger.save.statistic))} and apply</button>` : ""}${alternative ? `<button type="button" data-kin="trigger-save-alt">Roll ${escapeHTML(label(alternative))} and apply</button>` : ""}${data.trigger.damage && !data.trigger.save ? `<button type="button" data-kin="trigger-apply">Apply damage</button>` : ""}${data.trigger.effect ? `<button type="button" data-kin="trigger-apply">Apply ${escapeHTML(data.trigger.effect.name)}</button>` : ""}${!targets ? `<button type="button" data-kin="trigger-targets">Apply to targeted creatures</button>` : ""} <button type="button" data-kin="trigger-skip">Skip</button>`;
     root.appendChild(element);
-    element.querySelector('[data-kin="trigger-save"]')?.addEventListener("click", () => press(() => runTrigger(message, { save: true })).catch(error => notifyError("Aura trigger", error)));
-    element.querySelector('[data-kin="trigger-save-alt"]')?.addEventListener("click", () => press(() => runTrigger(message, { save: true, statistic: alternative })).catch(error => notifyError("Aura trigger", error)));
-    element.querySelectorAll('[data-kin="trigger-apply"]').forEach(node => node.addEventListener("click", () => press(() => runTrigger(message, { save: false })).catch(error => notifyError("Aura trigger", error))));
-    element.querySelector('[data-kin="trigger-targets"]')?.addEventListener("click", () => press(() => runTrigger(message, { save: Boolean(data.trigger.save), targets: [...game.user.targets].map(token => token.document.uuid) })).catch(error => notifyError("Aura trigger", error)));
-    element.querySelector('[data-kin="trigger-skip"]')?.addEventListener("click", () => press(async () => { if (message.flags[MODULE_ID].trigger.status === "open") await message.update({ [`flags.${MODULE_ID}.trigger.status`]: "skipped" }); }));
+    element.querySelector('[data-kin="trigger-save"]')?.addEventListener("click", () => press({ save: true }).catch(error => notifyError("Aura trigger", error)));
+    element.querySelector('[data-kin="trigger-save-alt"]')?.addEventListener("click", () => press({ save: true, statistic: alternative }).catch(error => notifyError("Aura trigger", error)));
+    element.querySelectorAll('[data-kin="trigger-apply"]').forEach(node => node.addEventListener("click", () => press({ save: false }).catch(error => notifyError("Aura trigger", error))));
+    element.querySelector('[data-kin="trigger-targets"]')?.addEventListener("click", () => press({ save: Boolean(data.trigger.save), targets: [...game.user.targets].map(token => token.document.uuid) }).catch(error => notifyError("Aura trigger", error)));
+    element.querySelector('[data-kin="trigger-skip"]')?.addEventListener("click", () => press({ skip: true }).catch(error => notifyError("Aura trigger", error)));
 }
 
 const label = slug => String(slug ?? "").replace(/^./, letter => letter.toUpperCase());
 
+registerPress("trigger", async (message, payload) => {
+    if (!payload.skip) return runTrigger(message, { save: Boolean(payload.save), targets: Array.isArray(payload.targets) ? payload.targets.filter((uuid) => typeof uuid === "string") : null, statistic: typeof payload.statistic === "string" ? payload.statistic : null });
+    if (message.flags[MODULE_ID].trigger.status === "open") await message.update({ [`flags.${MODULE_ID}.trigger.status`]: "skipped" });
+});
 export async function runTrigger(message, { save, targets = null, statistic: chosen = null }) {
     const data = message.flags[MODULE_ID].trigger;
     if (data.status !== "open") return;

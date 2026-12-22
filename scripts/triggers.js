@@ -9,7 +9,7 @@
 import { MODULE_ID, escapeHTML, isActiveGM, notifyError, componentsFormula, DamageRollClass, classDC, degreeKey } from "./utils.js";
 import { trackersOf } from "./tracker.js";
 import { applyChanges } from "./apply.js";
-import { once } from "./once.js";
+import { pressOnGM, registerPress } from "./once.js";
 import { straightPath } from "./move-path.js";
 
 const gmIds = () => ChatMessage.getWhisperRecipients("GM").map(user => user.id);
@@ -116,8 +116,8 @@ export function renderLaterCard(message, html) {
     element.className = "pf2e-kin-later";
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : `<button type="button" data-kin="later-apply">${data.save ? "Roll save and apply" : "Apply"}</button> <button type="button" data-kin="later-skip">Skip</button>`;
     root.appendChild(element);
-    element.querySelector('[data-kin="later-apply"]')?.addEventListener("click", () => once(`later:${message.id}`, () => runLater(message)).catch(error => notifyError("Lingering area", error)));
-    element.querySelector('[data-kin="later-skip"]')?.addEventListener("click", () => once(`later:${message.id}`, async () => { if (message.flags[MODULE_ID].later.status === "open") await message.update({ [`flags.${MODULE_ID}.later.status`]: "Skipped." }); }));
+    element.querySelector('[data-kin="later-apply"]')?.addEventListener("click", () => pressOnGM("later", message, {}).catch(error => notifyError("Lingering area", error)));
+    element.querySelector('[data-kin="later-skip"]')?.addEventListener("click", () => pressOnGM("later", message, { skip: true }).catch(error => notifyError("Lingering area", error)));
 }
 
 /** The kineticist whose impulse made a Region (its tracker's actor). */
@@ -189,8 +189,17 @@ export function renderFollowUpCard(message, html) {
     element.className = "pf2e-kin-followup";
     element.innerHTML = data.status !== "open" ? `<p><em>${escapeHTML(data.status)}</em></p>` : `<button type="button" data-kin="obeyed">It obeyed: the sigil vanishes</button> <button type="button" data-kin="ignite">It didn't: the sigil ignites</button>`;
     root.appendChild(element);
-    const finish = ignite => once(`follow-up:${message.id}`, async () => {
-        if (message.flags[MODULE_ID].followUpCard.status !== "open") return;
+    const finish = ignite => pressOnGM("follow-up", message, { ignite: Boolean(ignite) });
+    element.querySelector('[data-kin="obeyed"]')?.addEventListener("click", () => finish(false).catch(error => notifyError("Follow-up", error)));
+    element.querySelector('[data-kin="ignite"]')?.addEventListener("click", () => finish(true).catch(error => notifyError("Follow-up", error)));
+}
+registerPress("later", async (message, payload) => {
+    if (!payload.skip) return runLater(message);
+    if (message.flags[MODULE_ID].later.status === "open") await message.update({ [`flags.${MODULE_ID}.later.status`]: "Skipped." });
+});
+registerPress("follow-up", async (message, { ignite = false } = {}) => {
+        const data = message.flags?.[MODULE_ID]?.followUpCard;
+        if (data?.status !== "open") return;
         const token = await fromUuid(data.tokenUuid);
         const effect = await fromUuid(data.effectUuid).catch(() => null);
         let log = [];
@@ -201,10 +210,7 @@ export function renderFollowUpCard(message, html) {
         }
         if (effect) await effect.delete().catch(() => null);
         await message.update({ [`flags.${MODULE_ID}.followUpCard.status`]: ignite ? `Ignited: ${log.join("; ")}` : "Obeyed: the sigil vanishes." });
-    });
-    element.querySelector('[data-kin="obeyed"]')?.addEventListener("click", () => finish(false).catch(error => notifyError("Follow-up", error)));
-    element.querySelector('[data-kin="ignite"]')?.addEventListener("click", () => finish(true).catch(error => notifyError("Follow-up", error)));
-}
+});
 
 // ---------------------------------------------------------------- linked conditions, retaliation, critical hits
 

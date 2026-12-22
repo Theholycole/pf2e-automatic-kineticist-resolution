@@ -120,3 +120,33 @@ test("the module's updateCombat posts nothing when the GM steps a turn back", as
     const update = async direction => { posted.length = 0; for (const fn of handlers.updateCombat) fn(combat, { turn: combat.turn }, { direction }); await settle(); return posted.length; };
     assert.deepEqual([await update(1), await update(-1), await update(1)], [1, 0, 0]);
 });
+
+// (Astra's 12-22 recheck 2: two GMs pressing one card. The other GM's press goes to the active GM over the socket; the active GM runs every
+// press for a card one at a time, so the save is rolled and the damage dealt once. A player's socket press is ignored.)
+test("two GMs pressing one aura trigger: the other GM's press goes to the active GM, and the card applies once", async () => {
+    const { onPressSocket } = await import("../scripts/once.js");
+    const message = card("trigger", { holderTokenUuid: "Token.t", effectUuid: "Gone", trigger: { damage: fire, save: { statistic: "reflex" } }, targetTokenUuid: "Token.t", status: "open" });
+    messages.set(message.id, message);
+    let rolls = 0;
+    actor.saves = { reflex: { roll: async () => { rolls++; await null; return { degreeOfSuccess: 1 }; } } };
+    const other = { id: "gm2", isGM: true, isSelf: true, name: "GM 2", targets: new Set() };
+    const player = { id: "p", isGM: false };
+    const sent = [];
+    const saved = { user: game.user, users: game.users, socket: game.socket };
+    game.users = Object.assign([gm, other, player], { activeGM: { ...gm, isSelf: false, name: "GM" }, get: id => [gm, other, player].find(user => user.id === id) });
+    game.user = other;
+    game.socket = { emit: (_, data) => sent.push(data) };
+    aura.renderTriggerCard(message, html);
+    buttons['[data-kin="trigger-save"]']();
+    assert.equal(rolls, 0, "nothing rolled on the other GM's client");
+    assert.deepEqual(sent.map(data => [data.type, data.kind, data.messageId]), [["press", "trigger", message.id]]);
+    game.user = gm;
+    game.users.activeGM = gm;
+    onPressSocket(sent[0], "gm2");
+    onPressSocket({ ...sent[0], userId: "p" }, "p");
+    buttons['[data-kin="trigger-save"]']();
+    await settle();
+    assert.equal(rolls, 1);
+    assert.match(message.flags[MOD].trigger.status, /^applied/);
+    Object.assign(game, saved);
+});

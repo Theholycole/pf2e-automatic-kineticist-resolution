@@ -34,3 +34,9 @@ test("every handler of one update gets the same answer, and a reset fight starts
     forgetCombat(combat);
     assert.equal(isNewTurn(combat, { turn: 0 }, { direction: 1 }), true);
 });
+
+test("Astra's 12-22 recheck 5: A, B, C played, back to B, A removed, forward to C — C's turn isn't new again", () => {
+    const { to } = fight("reindex");
+    assert.deepEqual([to(1, 0, "a"), to(1, 1, "b"), to(1, 2, "c"), to(1, 1, "b", { direction: -1 }), to(1, 0, "b", {}), to(1, 1, "c")], [true, true, true, false, false, false]);
+    assert.equal(to(2, 0, "b"), true);
+});

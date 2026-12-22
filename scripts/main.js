@@ -15,6 +15,7 @@ import { countsAsEnabled } from "./card.js";
 import { resolveSave, resolveAttack, resolveHealing } from "../src/core/resolve.js";
 import { isNewTurn, forgetCombat } from "./turn-gate.js";
 import { readMove } from "./move-path.js";
+import { onPressSocket } from "./once.js";
 
 Hooks.once("init", () => {
     game.settings.register(MODULE_ID, "resolveButton", {
@@ -38,8 +39,9 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("ready", () => {
-    game.socket.on(SOCKET, data => {
+    game.socket.on(SOCKET, (data, senderId) => {
         if (data?.type === "card-op") void onSocket(data);
+        else if (data?.type === "press") onPressSocket(data, senderId);
         else if (data?.type === "notice" && data.userId === game.user.id) ui.notifications?.warn?.(data.text);
         else if (data?.type === "eat") void eat(data.messageId, data.eaterUuid).catch(error => notifyError("Eating", error));
     });
