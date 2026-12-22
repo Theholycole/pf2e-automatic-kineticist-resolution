@@ -8,6 +8,7 @@ import { isStanceEffect, isImpulseStance, KINETIC_AURA_UUID } from "../src/core/
 import { resolveAuraTrigger } from "../src/core/resolve.js";
 import { applyChanges, createEffect } from "./apply.js";
 import { trackersOf } from "./tracker.js";
+import { once } from "./once.js";
 
 import { noticeImmunity } from "./immunity-notice.js";
 // (Alchemists+ Chrysopoet: a rendered transmutation circle is "the area of your kinetic aura" and ends when an overflow impulse is used.)
@@ -125,11 +126,11 @@ export async function onTurnChange(combat, changes) {
 
 /**
  * A token moved (across the floor or up and down): did it enter a kineticist's aura (Thermal Nimbus, Crowned in Tempest's Fury, Drifting Pollen:
- * "enters"), or move on its ground (Winter Sleet: "moves on the ice")? Its start and end compared with the aura where the holder is now, on the
+ * "enters"), or move on its ground (Winter Sleet: "moves on the ice")? Every position it passed (its start and end without a path) compared with the aura where the holder is now, on the
  * token's own scene, level and elevation counted — a holder that moved doesn't leave stale membership behind.
  */
-export async function onTokenMove(tokenDocument, changes, options = {}) {
-    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes || "level" in changes) || options?.[MODULE_ID]?.forcedMovement) return;
+export async function onTokenMove(tokenDocument, changes, options = {}, path = null) {
+    if (!isActiveGM() || !("x" in changes || "y" in changes || "elevation" in changes || "level" in changes) || options?.[MODULE_ID]?.forcedMovement || options?.[MODULE_ID]?.undone) return;
     const holders = triggerHolders(tokenDocument.parent);
     if (!holders.length) return;
     const from = options?.[MODULE_ID]?.from ?? null;
@@ -137,16 +138,17 @@ export async function onTokenMove(tokenDocument, changes, options = {}) {
     // (The destination from the changes: an animated move's document can still hold the old position.)
     const to = footprint(tokenDocument, { x: changes.x ?? tokenDocument.x, y: changes.y ?? tokenDocument.y, elevation: changes.elevation ?? tokenDocument.elevation, level: "level" in changes ? changes.level : tokenDocument.level ?? null });
     const start = footprint(tokenDocument, from);
+    const places = path?.length > 1 ? path.map(at => footprint(tokenDocument, at)) : [start, to];
     const action = String(changes.movementAction ?? tokenDocument.movementAction ?? "").toLowerCase();
     for (const holder of holders) {
         if (holder.token.id === tokenDocument.id) continue;
-        const was = auraContains(holder.token, start);
-        const now = auraContains(holder.token, to);
+        const inside = places.map(place => auraContains(holder.token, place));
+        const entered = inside.some((now, i) => i > 0 && now && !inside[i - 1]);
         for (const trigger of holder.triggers) {
             const events = trigger.events ?? [];
-            if (events.includes("enter") && now && !was) await triggerCard(holder, trigger, tokenDocument, "enters the aura").catch(error => notifyError("An aura trigger", error));
-            // (Moving on the aura's ground: a move that starts or ends in it, across the floor — not a Crawl (a Step is the GM's to skip).)
-            if (events.includes("move-in-aura") && (now || was) && (start.x !== to.x || start.y !== to.y)) {
+            if (events.includes("enter") && entered) await triggerCard(holder, trigger, tokenDocument, "enters the aura").catch(error => notifyError("An aura trigger", error));
+            // (Moving on the aura's ground: a move that starts, passes or ends in it, across the floor — not a Crawl (a Step is the GM's to skip).)
+            if (events.includes("move-in-aura") && inside.some(Boolean) && places.some(place => place.x !== start.x || place.y !== start.y)) {
                 if ((trigger.exceptActions ?? []).includes(action)) continue;
                 await triggerCard(holder, trigger, tokenDocument, `moves in the aura${(trigger.exceptActions ?? []).includes("step") ? " (not if it Stepped)" : ""}`).catch(error => notifyError("An aura trigger", error));
             }
@@ -193,19 +195,21 @@ export function renderTriggerCard(message, html) {
     if (!game.user.isGM) return;
     const targets = data.targetTokenUuid ? [data.targetTokenUuid] : null;
     const alternative = data.trigger.save?.alternative;
+    const press = task => once(`trigger:${message.id}`, task);
     element.innerHTML = `${data.trigger.save ? `<button type="button" data-kin="trigger-save">Roll ${escapeHTML(label(data.trigger.save.statistic))} and apply</button>` : ""}${alternative ? `<button type="button" data-kin="trigger-save-alt">Roll ${escapeHTML(label(alternative))} and apply</button>` : ""}${data.trigger.damage && !data.trigger.save ? `<button type="button" data-kin="trigger-apply">Apply damage</button>` : ""}${data.trigger.effect ? `<button type="button" data-kin="trigger-apply">Apply ${escapeHTML(data.trigger.effect.name)}</button>` : ""}${!targets ? `<button type="button" data-kin="trigger-targets">Apply to targeted creatures</button>` : ""} <button type="button" data-kin="trigger-skip">Skip</button>`;
     root.appendChild(element);
-    element.querySelector('[data-kin="trigger-save"]')?.addEventListener("click", () => runTrigger(message, { save: true }).catch(error => notifyError("Aura trigger", error)));
-    element.querySelector('[data-kin="trigger-save-alt"]')?.addEventListener("click", () => runTrigger(message, { save: true, statistic: alternative }).catch(error => notifyError("Aura trigger", error)));
-    element.querySelectorAll('[data-kin="trigger-apply"]').forEach(node => node.addEventListener("click", () => runTrigger(message, { save: false }).catch(error => notifyError("Aura trigger", error))));
-    element.querySelector('[data-kin="trigger-targets"]')?.addEventListener("click", () => runTrigger(message, { save: Boolean(data.trigger.save), targets: [...game.user.targets].map(token => token.document.uuid) }).catch(error => notifyError("Aura trigger", error)));
-    element.querySelector('[data-kin="trigger-skip"]')?.addEventListener("click", () => message.update({ [`flags.${MODULE_ID}.trigger.status`]: "skipped" }));
+    element.querySelector('[data-kin="trigger-save"]')?.addEventListener("click", () => press(() => runTrigger(message, { save: true })).catch(error => notifyError("Aura trigger", error)));
+    element.querySelector('[data-kin="trigger-save-alt"]')?.addEventListener("click", () => press(() => runTrigger(message, { save: true, statistic: alternative })).catch(error => notifyError("Aura trigger", error)));
+    element.querySelectorAll('[data-kin="trigger-apply"]').forEach(node => node.addEventListener("click", () => press(() => runTrigger(message, { save: false })).catch(error => notifyError("Aura trigger", error))));
+    element.querySelector('[data-kin="trigger-targets"]')?.addEventListener("click", () => press(() => runTrigger(message, { save: Boolean(data.trigger.save), targets: [...game.user.targets].map(token => token.document.uuid) })).catch(error => notifyError("Aura trigger", error)));
+    element.querySelector('[data-kin="trigger-skip"]')?.addEventListener("click", () => press(async () => { if (message.flags[MODULE_ID].trigger.status === "open") await message.update({ [`flags.${MODULE_ID}.trigger.status`]: "skipped" }); }));
 }
 
 const label = slug => String(slug ?? "").replace(/^./, letter => letter.toUpperCase());
 
 export async function runTrigger(message, { save, targets = null, statistic: chosen = null }) {
     const data = message.flags[MODULE_ID].trigger;
+    if (data.status !== "open") return;
     const holderToken = await fromUuid(data.holderTokenUuid);
     const holder = holderToken?.actor;
     const effect = await fromUuid(data.effectUuid).catch(() => null);

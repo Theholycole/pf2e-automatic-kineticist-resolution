@@ -7,6 +7,7 @@
 import { MODULE_ID, escapeHTML, notifyError, tokenOf, isActiveGM, DamageRollClass, componentsFormula, distanceBetween } from "./utils.js";
 import { requestOp, stateOf } from "./card.js";
 import { createEffect, applyHealing } from "./apply.js";
+import { once } from "./once.js";
 
 import { noticeImmunity } from "./immunity-notice.js";
 const FOLDER = "Kineticist creations";
@@ -222,8 +223,13 @@ export function renderFoodCard(message, html) {
     });
 }
 
+/** A fruit is eaten once: a second press while the first one works is dropped (the active GM does them all). */
 export async function eat(messageId, eaterUuid) {
     if (!isActiveGM()) return;
+    return once(`eat:${messageId}`, () => eatNow(messageId, eaterUuid));
+}
+
+async function eatNow(messageId, eaterUuid) {
     const message = game.messages.get(messageId);
     const data = message?.flags?.[MODULE_ID]?.food;
     const eater = await fromUuid(eaterUuid);
