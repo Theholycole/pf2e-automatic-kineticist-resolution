@@ -69,6 +69,8 @@ async function settlePress(message, { how, id = null }) {
     // (Only the reservation the GM decided on: a late or repeated decision about an earlier one does nothing.)
     if (!press || !id || press.id !== id) return;
     const flag = FLAGS[press.kind];
+    // (And only while the card is still open: an applied card whose reservation couldn't be cleared keeps its receipt.)
+    if (card.flags?.[MODULE]?.[flag]?.status !== "open") return;
     if (how === "done") await card.update({ [`flags.${MODULE}.${flag}.status`]: "Marked done by the GM", [`flags.${MODULE}.press`]: null });
     else if (how === "reopen") await card.update({ [`flags.${MODULE}.press`]: null });
 }

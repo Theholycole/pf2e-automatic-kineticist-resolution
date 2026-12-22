@@ -208,3 +208,11 @@ test("a late Reopen for an earlier reservation doesn't clear a later one", async
     await runPress("settle", message, { how: "done", id: second });
     assert.equal(message.flags[MOD].trigger.status, "Marked done by the GM");
 });
+
+test("a late Mark done on an applied card whose reservation wasn't cleared keeps the card's receipt", async () => {
+    const { runPress } = await import("../scripts/once.js");
+    const message = card("trigger", { status: "applied: 3 fire" });
+    message.flags[MOD].press = { kind: "trigger", id: "C", at: 0 };
+    await runPress("settle", message, { how: "done", id: "C" });
+    assert.equal(message.flags[MOD].trigger.status, "applied: 3 fire");
+});
