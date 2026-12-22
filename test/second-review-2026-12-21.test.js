@@ -186,3 +186,25 @@ test("an aura trigger whose applied status is vetoed: no second run; the GM mark
     assert.equal(rolls, 2, "reopened by the GM: run again, on purpose");
     assert.match(message.flags[MOD].trigger.status, /^applied/);
 });
+
+// (Astra's third 12-22 recheck: a delayed copy of a Reopen for reservation A, arriving after a later attempt B left its own reservation,
+// does nothing — the next press is still refused.)
+test("a late Reopen for an earlier reservation doesn't clear a later one", async () => {
+    const { runPress, registerPress } = await import("../scripts/once.js");
+    const data = { status: "open" };
+    const message = card("trigger", data);
+    message.flags[MOD].press = { kind: "trigger", id: "A", at: 0 };
+    let runs = 0;
+    registerPress("trigger", async () => { runs++; });
+    await runPress("settle", message, { how: "reopen", id: "A" });
+    await runPress("trigger", message, {}).catch(() => null);
+    assert.equal(runs, 1);
+    const second = message.flags[MOD].press?.id;
+    assert.ok(second && second !== "A", "attempt B's reservation kept (its status never landed)");
+    await runPress("settle", message, { how: "reopen", id: "A" });
+    await runPress("settle", message, { how: "reopen" });
+    await assert.rejects(runPress("trigger", message, {}), /check by hand/);
+    assert.equal(runs, 1, "no repeat");
+    await runPress("settle", message, { how: "done", id: second });
+    assert.equal(message.flags[MOD].trigger.status, "Marked done by the GM");
+});

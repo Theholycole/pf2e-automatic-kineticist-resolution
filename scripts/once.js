@@ -35,8 +35,9 @@ export async function runPress(kind, target, payload, userId) {
     const run = handlers.get(kind);
     const message = typeof target === "string" ? game.messages?.get?.(target) : target;
     if (!run || !message) return undefined;
-    if (kind === "settle") return once(`settle:${message.id}`, () => settlePress(message, payload ?? {}));
-    return once(`${kind}:${message.id}`, async () => {
+    // (Astra's third 12-22 recheck: a settlement and a press of one card in one queue — the settlement for the reservation the GM saw.)
+    if (kind === "settle") return inTurn(message.id, () => settlePress(message, payload ?? {}));
+    return once(`${kind}:${message.id}`, () => inTurn(message.id, async () => {
         const flag = FLAGS[kind];
         const card = latest(message);
         if (card.flags?.[MODULE]?.[flag]?.status !== "open") return undefined;
@@ -52,13 +53,21 @@ export async function runPress(kind, target, payload, userId) {
             // (Its status written — applied, skipped —, or an error that says nothing was applied: the reservation let go. Else it stays.)
             if (now.flags?.[MODULE]?.[flag]?.status !== "open" || threw?.nothingApplied) await Promise.resolve(now.update({ [`flags.${MODULE}.press`]: null })).catch(() => null);
         }
-    });
+    }));
+}
+const turns = new Map();
+function inTurn(key, task) {
+    const run = (turns.get(key) ?? Promise.resolve()).catch(() => {}).then(task);
+    turns.set(key, run);
+    run.finally(() => { if (turns.get(key) === run) turns.delete(key); }).catch(() => {});
+    return run;
 }
 registerPress("settle", () => undefined);
-async function settlePress(message, { how }) {
+async function settlePress(message, { how, id = null }) {
     const card = latest(message);
     const press = card.flags?.[MODULE]?.press;
-    if (!press) return;
+    // (Only the reservation the GM decided on: a late or repeated decision about an earlier one does nothing.)
+    if (!press || !id || press.id !== id) return;
     const flag = FLAGS[press.kind];
     if (how === "done") await card.update({ [`flags.${MODULE}.${flag}.status`]: "Marked done by the GM", [`flags.${MODULE}.press`]: null });
     else if (how === "reopen") await card.update({ [`flags.${MODULE}.press`]: null });
@@ -68,11 +77,21 @@ export function unsurePress(message, element, root) {
     const press = message.flags?.[MODULE]?.press;
     const flag = press ? FLAGS[press.kind] : null;
     if (!press || message.flags?.[MODULE]?.[flag]?.status !== "open") return false;
-    if (Date.now() - Number(press.at) < 30000) { element.innerHTML = "<p><em>Applying…</em></p>"; root.appendChild(element); return true; }
+    const left = 30000 - (Date.now() - Number(press.at));
+    if (left > 0) {
+        element.innerHTML = "<p><em>Applying…</em></p>";
+        root.appendChild(element);
+        // (Its controls at the deadline, while that same reservation stands — not only on the next render.)
+        setTimeout(() => {
+            const now = latest(message);
+            if (now.flags?.[MODULE]?.press?.id === press.id) ui.chat?.updateMessage?.(now);
+        }, left + 250);
+        return true;
+    }
     element.innerHTML = `<p><em>An earlier press may or may not have applied: check HP and effects by hand.</em></p>${game.user.isGM ? '<button type="button" data-kin="press-done">It applied: mark done</button> <button type="button" data-kin="press-reopen">It didn\'t: reopen</button>' : ""}`;
     root.appendChild(element);
-    element.querySelector('[data-kin="press-done"]')?.addEventListener("click", () => pressOnGM("settle", message, { how: "done" }).catch((error) => ui.notifications?.error?.(error.message)));
-    element.querySelector('[data-kin="press-reopen"]')?.addEventListener("click", () => pressOnGM("settle", message, { how: "reopen" }).catch((error) => ui.notifications?.error?.(error.message)));
+    element.querySelector('[data-kin="press-done"]')?.addEventListener("click", () => pressOnGM("settle", message, { how: "done", id: press.id }).catch((error) => ui.notifications?.error?.(error.message)));
+    element.querySelector('[data-kin="press-reopen"]')?.addEventListener("click", () => pressOnGM("settle", message, { how: "reopen", id: press.id }).catch((error) => ui.notifications?.error?.(error.message)));
     return true;
 }
 export function onPressSocket(data, senderId) {
