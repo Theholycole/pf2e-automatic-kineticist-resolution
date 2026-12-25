@@ -129,6 +129,8 @@ export function storedRoll(json) {
 
 export async function applyDamageChange(actor, change, context) {
     const token = tokenOf(actor, change.tokenId);
+    // (One impulse on a stand and its user counts once: the Stand module knows it by this.)
+    const effectUse = `impulse:${context.instanceId}:${change.amount != null ? `amount:${change.type ?? "untyped"}` : change.components ? "components" : "roll"}`;
     let damage;
     if (change.amount != null) {
         const DamageRoll = DamageRollClass();
@@ -154,9 +156,9 @@ export async function applyDamageChange(actor, change, context) {
             content: `<p><strong>Extract Element</strong> — ${escapeHTML(actor.name)}: ${adjusted.notes.map(escapeHTML).join("; ")}. ${adjusted.total} damage.</p>` }).catch(() => null);
         const DamageRoll = DamageRollClass();
         const flat = await new DamageRoll(`${adjusted.total}[untyped]`).evaluate();
-        return actor.applyDamage({ damage: flat, token: token?.object ?? token ?? undefined, item: context.item ?? undefined, rollOptions, skipIWR: true });
+        return actor.applyDamage({ damage: flat, token: token?.object ?? token ?? undefined, item: context.item ?? undefined, rollOptions, skipIWR: true, effectUse });
     }
-    return actor.applyDamage({ damage, token: token?.object ?? token ?? undefined, item: context.item ?? undefined, rollOptions, skipIWR: Boolean(change.skipIwr) });
+    return actor.applyDamage({ damage, token: token?.object ?? token ?? undefined, item: context.item ?? undefined, rollOptions, skipIWR: Boolean(change.skipIwr), effectUse });
 }
 
 /** The creature's live (not expired) "Elemental Matter Extracted" Effect from this kineticist (null: none, expired, or another kineticist's). */
@@ -237,7 +239,7 @@ export function extractedDamage(actor, roll, rollOptions = []) {
 export async function applyHealing(actor, amount, context) {
     if (!(amount > 0)) return null;
     const token = tokenOf(actor);
-    return actor.applyDamage({ damage: -amount, token: token?.object ?? token ?? undefined, skipIWR: true, rollOptions: new Set(["item:trait:healing", "item:trait:impulse"]) });
+    return actor.applyDamage({ damage: -amount, token: token?.object ?? token ?? undefined, skipIWR: true, effectUse: `impulse:${context?.instanceId ?? foundry.utils.randomID()}:heal`, rollOptions: new Set(["item:trait:healing", "item:trait:impulse"]) });
 }
 
 export async function applyTempHp(actor, amount) {
