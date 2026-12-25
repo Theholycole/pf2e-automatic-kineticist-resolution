@@ -252,7 +252,7 @@ export async function runTrigger(message, { save, targets = null, statistic: cho
         // (Conditions from a stance's save — Drifting Pollen — are linked to the stance so a creature "doesn't attempt a new save if already affected".)
         changes.push(...list.map(change => change.op === "condition" ? { ...change, duration: change.duration ?? null, flags: { trigger: effect?.id ?? null } } : change));
     }
-    const log = await applyChanges(changes, { sourceActor: holder, sourceToken: holderToken, item: null, plan: { source: { name: effect?.name ?? "Aura" }, level: holder.level, traits: [] }, instanceId: effect?.flags?.[MODULE_ID]?.instance ?? null, damageJSON, targets: map, dc: classDC(holder) });
+    const log = await applyChanges(changes, { sourceActor: holder, sourceToken: holderToken, item: null, plan: { source: { name: effect?.name ?? "Aura" }, level: holder.level, traits: [] }, instanceId: effect?.flags?.[MODULE_ID]?.instance ?? null, occurrence: message.id, damageJSON, targets: map, dc: classDC(holder) });
     await message.update({ [`flags.${MODULE_ID}.trigger.status`]: `applied: ${log.join("; ")}` });
 }
 

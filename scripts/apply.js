@@ -129,8 +129,9 @@ export function storedRoll(json) {
 
 export async function applyDamageChange(actor, change, context) {
     const token = tokenOf(actor, change.tokenId);
-    // (One impulse on a stand and its user counts once: the Stand module knows it by this.)
-    const effectUse = `impulse:${context.instanceId}:${change.amount != null ? `amount:${change.type ?? "untyped"}` : change.components ? "components" : "roll"}`;
+    // (One card's or pulse's damage to a stand and its user counts once: the Stand module knows it by this. Without an occurrence it goes by
+    // the roll itself, so a later pulse of the same impulse is its own.)
+    const effectUse = context.occurrence ? `impulse:${context.occurrence}:${change.amount != null ? `amount:${change.type ?? "untyped"}` : change.components ? `components:${JSON.stringify(change.components)}` : "roll"}` : undefined;
     let damage;
     if (change.amount != null) {
         const DamageRoll = DamageRollClass();
@@ -239,7 +240,7 @@ export function extractedDamage(actor, roll, rollOptions = []) {
 export async function applyHealing(actor, amount, context) {
     if (!(amount > 0)) return null;
     const token = tokenOf(actor);
-    return actor.applyDamage({ damage: -amount, token: token?.object ?? token ?? undefined, skipIWR: true, effectUse: `impulse:${context?.instanceId ?? foundry.utils.randomID()}:heal`, rollOptions: new Set(["item:trait:healing", "item:trait:impulse"]) });
+    return actor.applyDamage({ damage: -amount, token: token?.object ?? token ?? undefined, skipIWR: true, effectUse: context?.occurrence ? `impulse:${context.occurrence}:heal` : undefined, rollOptions: new Set(["item:trait:healing", "item:trait:impulse"]) });
 }
 
 export async function applyTempHp(actor, amount) {
@@ -249,7 +250,7 @@ export async function applyTempHp(actor, amount) {
 
 /**
  * Apply one Change op; throws when it can't be done (its creature gone included). Returns its log line. context: { sourceActor, sourceToken, item,
- * plan, instanceId, damageJSON, healingTotal, dc, regionUuid, targets: Map(id → { actor, token }) }.
+ * plan, instanceId, occurrence (this application of it, the same for all its creatures), damageJSON, healingTotal, dc, regionUuid, targets: Map(id → { actor, token }) }.
  */
 export async function applyChange(change, context) {
     const entry = change.target === "source" ? { actor: context.sourceActor, token: context.sourceToken } : context.targets?.get?.(change.target) ?? null;

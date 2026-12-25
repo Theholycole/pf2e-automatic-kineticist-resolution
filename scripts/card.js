@@ -936,7 +936,7 @@ async function applyCard(card, { choice = null, key = null } = {}) {
         return { status: "incomplete", missing };
     }
     state.missing = [];
-    const context = { sourceActor, sourceToken, item, plan, instanceId: state.id, damageJSON: state.damage?.json ?? null, healingTotal: state.healing?.total ?? null, dc: state.dc, targets, regionUuid: state.regionUuid ?? null,
+    const context = { sourceActor, sourceToken, item, plan, instanceId: state.id, occurrence: state.id, damageJSON: state.damage?.json ?? null, healingTotal: state.healing?.total ?? null, dc: state.dc, targets, regionUuid: state.regionUuid ?? null,
         areaCenter: plan.targeting.area && ["burst", "cylinder"].includes(plan.targeting.area.type) && state.areaCenter?.x != null ? state.areaCenter : null, answers: state.answers, countsAs: state.countsAs, nonlethal: Boolean(state.pacifying) };
     // The steps, each with its record key: the changes, then what acts on the scene or the kineticist.
     const steps = keyChanges(changes).map(({ key, change }) => ({ key, change, run: async () => [await applyChange(change, context)] }));
